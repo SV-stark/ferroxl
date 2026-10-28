@@ -10,14 +10,13 @@ Status key: **shipped**, **next**, **later**, **declined**, **partial**.
 
 ## 1. Formula evaluation (`workbook.recalculate()`)
 
-**Status: shipped in 0.1.7, as a deliberate subset.** This entry is kept because the
-reasoning below still governs what is *missing*, which is most of the interesting functions.
+**Status: shipped in 0.1.7, expanded in 0.2.0.**
 
-What shipped is the part that can be made correct: the operators, `SUM`, `AVERAGE`, `MIN`,
-`MAX`, `COUNT`, `COUNTA`, `PRODUCT`, `ROUND`/`ROUNDUP`/`ROUNDDOWN`, `ABS`, `INT`, `SIGN`,
-`SQRT`, `MOD`, `POWER`, `IF`, `IFERROR`, `AND`/`OR`/`NOT`, and the common text functions.
-`VLOOKUP`, `XLOOKUP`, `INDEX` and `MATCH` are still absent, for the reasons given below, and a
-formula naming one comes back *unresolved* rather than with a plausible number.
+The initial release shipped the core operators, aggregates, `IF`/`IFERROR`, `AND`/`OR`/`NOT`,
+and common text functions (31 functions). In 0.2.0, lookups (`INDEX`, `MATCH`, `VLOOKUP`, `XLOOKUP`),
+conditional aggregates (`SUMIF`, `COUNTIF`), `CHOOSE`, and type inspection (`ISBLANK`, `ISNUMBER`,
+`ISTEXT`, `ISERROR`) shipped, and multi-criteria aggregates (`SUMIFS`, `COUNTIFS`), bringing total supported functions to 44. Supports whole-column ranges (`A:A`, `I:I`), single-quoted Unicode sheet names, and automatic `<v>` caching on save via `recalculate_on_save`. Multi-pass dependency-order
+propagation allows chained formulas to resolve iteratively up to 50 passes.
 
 ### What it would take
 
@@ -51,8 +50,7 @@ the values it computed and the errors it could not, and writes `<v>` only where 
 A shipped function list in the docs, so a caller can check `supports("XLOOKUP")` instead of
 discovering the gap by getting a wrong number; there is a test asserting that list matches the
 dispatcher, so a name cannot be advertised without being implemented. Deprecations excluded.
-Arithmetic, comparison, `IF`, `AND`/`OR`/`NOT` and the aggregates first; `SUMIFS` stays out
-until it is right.
+Arithmetic, comparison, `IF`, `AND`/`OR`/`NOT` and the aggregates first; `SUMIFS` and `COUNTIFS` now shipped with multi-range alignment.
 
 ### What is still worth doing
 
@@ -184,8 +182,8 @@ justification is parity with a library that has no such dependency.
 
 ## 5. Workbook diffing
 
-**Status: next.** The best value per unit of work on this list, and it builds directly on
-what shipped in 0.1.2.
+**Status: shipped in 0.2.0.** Exposed via the MCP tool `diff_workbooks`, computing structural
+sheet additions, removals, and per-cell value/formula changes across workbooks.
 
 ### Why it is tractable
 
@@ -262,7 +260,7 @@ dependency tracing.
 
 ## 8. MCP superpowers
 
-**Status: partial — dependency tracing shipped; the rest is next.**
+**Status: shipped.** Dependency tracing, `read_range_markdown`, `get_column_by_header` (with candidate suggestion), `diff_workbooks`, `evaluate_formula` sandbox, and `audit_health` all shipped.
 
 ### Done
 
@@ -302,11 +300,8 @@ a tool an agent trusts and one it has to double-check every time.
 2. **0.1.3** — the `formula::Translator` half of formula evaluation. Shipped.
 3. **0.1.7** — the evaluator and pass-through preservation. Shipped, both as deliberate
    subsets: 31 functions and the unmodelled parts.
-4. **Next** — `compress_to_markdown`, `get_column_by_header`, workbook diffing. All small,
-   all independent, all useful, and none of them has to be right rather than merely present.
-5. **0.2.0** — multi-pass recalculation in dependency order, and the lookups
-   (`VLOOKUP`, `XLOOKUP`, `INDEX`, `MATCH`) that most often want a cached value. These have
-   to be right rather than merely present, so they get a version bump and their own review.
+4. **0.2.0** — `read_range_markdown` (compress to markdown), `get_column_by_header`, workbook diffing (`diff_workbooks`), `evaluate_formula` sandbox, `audit_health`. Shipped.
+5. **0.2.0** — multi-pass recalculation in dependency order, lookups (`VLOOKUP`, `XLOOKUP`, `INDEX`, `MATCH`), conditional aggregates (`SUMIF`, `COUNTIF`), `CHOOSE`, and type inspection (`ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`), plus `_xlfn.` formula prefixing in the OOXML writer. Shipped.
 6. **0.3.0** — editing the constructs that are currently passed through, and rayon.
 
 What is left on 4 and 5 does not change the dependency set or the round-trip model, which is

@@ -400,6 +400,22 @@ CASES = [
          check=lambda d: d["row_count"] == 6 and "Two line items" in d["csv"],
          note="the whole used range, gaps kept"),
 
+    Case("read_range_markdown", "orders", {"sheet": "Orders", "range": "A1:B3"},
+         check=lambda d: "| Item | Qty |" in d["markdown"] and "| Bolt | 10 |" in d["markdown"],
+         note="formats range as a clean markdown table"),
+    Case("get_column_by_header", "orders", {"sheet": "Orders", "name": "Qty"},
+         check=lambda d: d["column"] == "B" and d["header"] == "Qty",
+         note="locates column by header name"),
+    Case("diff_workbooks", "orders", {"other_path": "orders.xlsx"},
+         check=lambda d: d["total_cell_changes"] == 0 and d["sheets_added"] == [],
+         note="compares workbooks and detects changes"),
+    Case("evaluate_formula", "orders", {"formula": "=SUM(B2:B3)", "sheet": "Orders"},
+         check=lambda d: d["display"] == "35" and d["value"]["value"] == 35,
+         note="evaluates formula in sandbox context"),
+    Case("audit_health", "orders", {},
+         check=lambda d: d["status"] == "clean" and d["error_count"] == 0,
+         note="scans workbook health, errors and circular references"),
+
     # -- Structure ----------------------------------------------------------------------
     Case("create_workbook", "orders", {"path": "fresh.xlsx", "sheets": ["Alpha", "Beta"]},
          verify_as="fresh.xlsx",

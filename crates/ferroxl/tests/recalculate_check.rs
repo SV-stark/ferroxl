@@ -30,7 +30,10 @@ fn sample() -> Vec<u8> {
     sheet.set("C4", CellValue::formula("=1/0")).expect("cell");
     // A formula this module will not evaluate: it must get no value at all.
     sheet
-        .set("C5", CellValue::formula("=VLOOKUP(A1,A1:A3,1)"))
+        .set(
+            "C5",
+            CellValue::formula("=WEBSERVICE(\"http://example.com\")"),
+        )
         .expect("cell");
 
     let report = workbook.recalculate();
@@ -38,7 +41,7 @@ fn sample() -> Vec<u8> {
     assert_eq!(report.unresolved.len(), 1, "one refused");
     assert_eq!(
         report.unresolved[0].reason,
-        "unsupported function VLOOKUP()"
+        "unsupported function WEBSERVICE()"
     );
     assert_eq!(
         workbook.calculation.full_calc_on_load,
@@ -176,5 +179,33 @@ fn recalculating_twice_is_stable() {
     assert_eq!(
         workbook.cached_value("Sheet1", "A2"),
         Some(&CellValue::Number(6.0))
+    );
+}
+
+#[test]
+fn chained_multi_pass_recalculation_evaluates_in_dependency_order() {
+    let mut workbook = Workbook::new();
+    {
+        let sheet = workbook.active_sheet_mut().expect("sheet");
+        sheet.set("A1", CellValue::Number(10.0)).expect("cell");
+        sheet.set("A2", CellValue::formula("=A1*2")).expect("cell");
+        sheet.set("A3", CellValue::formula("=A2+5")).expect("cell");
+        sheet.set("A4", CellValue::formula("=A3*10")).expect("cell");
+    }
+
+    let report = workbook.recalculate();
+    assert_eq!(report.computed_count(), 3);
+    assert!(report.is_complete());
+    assert_eq!(
+        workbook.cached_value("Sheet1", "A2"),
+        Some(&CellValue::Number(20.0))
+    );
+    assert_eq!(
+        workbook.cached_value("Sheet1", "A3"),
+        Some(&CellValue::Number(25.0))
+    );
+    assert_eq!(
+        workbook.cached_value("Sheet1", "A4"),
+        Some(&CellValue::Number(250.0))
     );
 }

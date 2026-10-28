@@ -95,6 +95,14 @@ impl NumberFormat {
     pub const FORMAT_NUMBER_COMMA_SEPARATED1: &'static str = "#,##0.00";
     /// Comma-separated accounting.
     pub const FORMAT_NUMBER_COMMA_SEPARATED2: &'static str = "#,##0.00_-";
+    /// Indian numbering system (Lakhs & Crores): e.g. 12,34,567.89
+    pub const FORMAT_NUMBER_INDIAN: &'static str =
+        "[>=10000000]##\\,##\\,##\\,##0.00;[>=100000]##\\,##\\,##0.00;##,##0.00";
+    /// Indian currency (Rupees) format: e.g. ₹ 12,34,567.89
+    pub const FORMAT_CURRENCY_INR: &'static str = "₹ #,##,##0.00;₹ -#,##,##0.00";
+    /// Full Indian currency format with conditional Lakhs & Crores separators
+    pub const FORMAT_CURRENCY_INR_LAKHS: &'static str =
+        "[>=10000000]₹ ##\\,##\\,##\\,##0.00;[>=100000]₹ ##\\,##\\,##0.00;₹ ##,##0.00";
     /// Whole-number percentage.
     pub const FORMAT_PERCENTAGE: &'static str = "0%";
     /// Percentage with two decimals.

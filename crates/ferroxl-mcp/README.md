@@ -33,7 +33,7 @@ sandbox: a caller that can launch this process can already do whatever it likes.
 
 ```console
 $ ferroxl-mcp --help
-ferroxl-mcp 0.1.10 - a Model Context Protocol server for Excel workbooks
+ferroxl-mcp 0.2.0 - a Model Context Protocol server for Excel workbooks
 
 USAGE:
     ferroxl-mcp [--root <directory>]
@@ -62,24 +62,26 @@ The server speaks JSON-RPC 2.0 over stdio, one message per line.
 
 ## Tools
 
-41 tools, in six groups. To see the arguments each one takes, list them from your agent, or
+50 tools, in six groups. To see the arguments each one takes, list them from your agent, or
 read `crates/ferroxl-mcp/src/tools.rs`.
 
-**Inspection** — `list_sheets`, `describe_sheet`, `read_cells`, `read_formulas`,
-`trace_precedents`, `trace_dependents`, `check_circular_references`, `add_data_bar`,
-`add_icon_set`, `add_table`, `describe_table`, `set_gradient_fill`, `search_values`,
-`summarize_range`, `list_comments`, `list_named_ranges`, `export_csv`.
+**Inspection & Reconciliation** — `list_sheets`, `describe_sheet`, `read_cells`, `read_range_markdown`,
+`read_formulas`, `get_column_by_header`, `trace_precedents`, `trace_dependents`,
+`check_circular_references`, `audit_health`, `diff_workbooks`, `evaluate_formula`,
+`recalculate_workbook`, `reconcile_ranges`, `add_data_bar`, `add_icon_set`, `add_table`,
+`describe_table`, `set_gradient_fill`, `search_values`, `summarize_range`, `list_comments`,
+`list_named_ranges`, `export_csv`.
 
 **Structure** — `create_workbook`, `add_sheet`, `remove_sheet`, `rename_sheet`,
 `merge_cells`, `unmerge_cells`, `freeze_panes`, `set_auto_filter`, `add_named_range`.
 
-**Values** — `set_cell`, `write_cells`, `append_row`, `clear_cells`. Formulas go through
-the same tools as values; there is no separate formula tool.
+**Values** — `set_cell`, `write_cells`, `write_range`, `append_row`, `clear_cells`. Formulas go through
+the same tools as values; `write_range` writes 2D matrices in one call to optimize context-window token usage.
 
-**Layout** — `set_column_width`, `set_row_height`, `set_header_footer`, `add_hyperlink`.
+**Layout** — `set_column_width`, `autofit_columns`, `set_row_height`, `set_header_footer`, `add_hyperlink`.
 
 **Formatting** — `style_cells`, `set_number_format`, `add_data_validation`,
-`add_conditional_format`.
+`add_conditional_format`. Supports standard format strings and Indian numbering presets (`"indian"`, `"lakhs"`, `"crores"`, `"inr"`, `"rupees"`, `"inr_lakhs"`).
 
 **Media and annotations** — `add_chart`, `add_image`, `add_comment`.
 
@@ -89,10 +91,9 @@ coordinates. Where a list could be arbitrarily long — a cell with thousands of
 the summary names the first dozen and gives the count, because the count is what changes
 the next decision and the list would only consume the context window needed to make one.
 
-The three tracing tools answer what openpyxl cannot at all: which cells feed a cell, which
-formulas would go stale if one changed, and every circular reference as a closed path.
-Excel refuses to calculate a workbook with a cycle, so `check_circular_references` is worth
-running before trusting a file you did not create.
+The tracing and auditing tools answer what openpyxl cannot at all: which cells feed a cell, which
+formulas would go stale if one changed, every circular reference as a closed path, forensic overwrites
+of formulas with hardcoded constants (`diff_workbooks`), and cross-workbook reconciliation joins (`reconcile_ranges`).
 
 ## Values
 
@@ -102,8 +103,8 @@ not have to learn a wrapper object:
 | JSON | Stored as |
 | --- | --- |
 | a string beginning `=` | a formula |
-| `"2010-01-18"` | a date |
-| `"2010-01-18T14:15:20"` | a timestamp |
+| `"2010-01-18"` or `"18-01-2010"` | a date |
+| `"2010-01-18T14:15:20"` or `"18-01-2010 14:15:20"` | a timestamp |
 | `"14:15:20"` | a time of day |
 | `"50%"` | the number `0.5` |
 | a number | a number |
@@ -118,16 +119,13 @@ it evaluates to:
 { "cell": "B2", "value": { "type": "formula", "value": "=SUM(B2:B9)" } }
 ```
 
-## What it will not do
+## Recalculation & Formula Engine
 
-The server does not evaluate formulas. A cell written with a formula has no cached result,
-exactly as openpyxl writes it, so `read_cells` returns the formula rather than a number.
-`trace_precedents` and `trace_dependents` answer the questions about the graph that a
-calculated value would otherwise have been needed for.
+The server can evaluate formulas in two ways:
+- `evaluate_formula`: Sandbox formula evaluation against active sheet context without saving.
+- `recalculate_workbook`: Evaluates formulas in multi-pass dependency order (up to 50 passes) and caches computed results into `<v>` tags, returning a structured audit report of computed and unresolved formulas. This enables downstream consumers (Pandas, openpyxl `data_only=True`, web viewers) to read evaluated numbers.
 
-The underlying library can evaluate formulas — `Workbook::recalculate()` — but the server
-does not expose it, because a model asking for a number that came from a partial evaluator
-is worse off than one reading the formula.
+The formula engine supports 44 standard and financial functions, including `VLOOKUP`, `XLOOKUP`, `INDEX`, `MATCH`, `SUMIFS`, `COUNTIFS`, `SUMIF`, `COUNTIF`, and handles whole-column ranges (`A:A`) and single-quoted Unicode sheet names.
 
 ## Errors
 

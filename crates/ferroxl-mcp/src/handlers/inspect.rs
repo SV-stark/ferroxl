@@ -601,6 +601,765 @@ fn sheet_error(workbook: &ferroxl::Workbook, name: &str) -> String {
     unknown_sheet(workbook, name)
 }
 
+/// Read a rectangular range as a GitHub-flavored Markdown table.
+pub fn read_range_markdown(workspace: &Workspace, args: &Args) -> Handled {
+    let workbook = open(workspace, args)?;
+    let index = sheet_index(&workbook, args)?;
+    let sheet = &workbook.worksheets[index];
+    let range = used_range(sheet, args)?;
+    let headers = args.opt_bool("headers", true);
+    let rows = sheet.range_values(&range).map_err(err)?;
+    if rows.is_empty() {
+        return Ok((
+            "Empty range".to_string(),
+            json!({ "markdown": "", "rows": 0, "columns": 0 }),
+        ));
+    }
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut md = String::new();
+
+    if headers && !rows.is_empty() {
+        let header_row = &rows[0];
+        md.push('|');
+        for c in 0..cols {
+            let text = header_row
+                .get(c)
+                .map(values::to_display)
+                .unwrap_or_default();
+            md.push(' ');
+            md.push_str(&text.replace('|', "\\|"));
+            md.push_str(" |");
+        }
+        md.push('\n');
+        md.push('|');
+        for _ in 0..cols {
+            md.push_str(" --- |");
+        }
+        md.push('\n');
+        for row in rows.iter().skip(1) {
+            md.push('|');
+            for c in 0..cols {
+                let text = row.get(c).map(values::to_display).unwrap_or_default();
+                md.push(' ');
+                md.push_str(&text.replace('|', "\\|"));
+                md.push_str(" |");
+            }
+            md.push('\n');
+        }
+    } else {
+        md.push('|');
+        for c in 0..cols {
+            md.push_str(&format!(" Col {} |", c + 1));
+        }
+        md.push('\n');
+        md.push('|');
+        for _ in 0..cols {
+            md.push_str(" --- |");
+        }
+        md.push('\n');
+        for row in &rows {
+            md.push('|');
+            for c in 0..cols {
+                let text = row.get(c).map(values::to_display).unwrap_or_default();
+                md.push(' ');
+                md.push_str(&text.replace('|', "\\|"));
+                md.push_str(" |");
+            }
+            md.push('\n');
+        }
+    }
+
+    let summary = format!(
+        "{} row{} x {} column{} from {}!{} as Markdown table",
+        rows.len(),
+        if rows.len() == 1 { "" } else { "s" },
+        cols,
+        if cols == 1 { "" } else { "s" },
+        sheet.title,
+        range
+    );
+    Ok((
+        summary,
+        json!({
+            "sheet": sheet.title,
+            "range": range,
+            "rows": rows.len(),
+            "columns": cols,
+            "markdown": md
+        }),
+    ))
+}
+
+/// Retrieve all values of a column by looking up its header label.
+pub fn get_column_by_header(workspace: &Workspace, args: &Args) -> Handled {
+    let workbook = open(workspace, args)?;
+    let index = sheet_index(&workbook, args)?;
+    let sheet = &workbook.worksheets[index];
+    let name = args.require_str("name")?;
+    let header_row_idx = args.opt_usize("header_row").unwrap_or(1) as u32;
+
+    let dim = sheet
+        .calculate_dimension()
+        .unwrap_or_else(|_| "A1:A1".to_string());
+    let cell_range = ferroxl::worksheet::cell_range::CellRange::parse(&dim).map_err(err)?;
+    let (min_col, _, max_col, max_row) = cell_range.bounds();
+
+    let mut found_col: Option<u32> = None;
+    let mut candidate_headers: Vec<String> = Vec::new();
+
+    for col in min_col..=max_col {
+        let coord =
+            ferroxl::cell::utils::coordinate_from_index(col, header_row_idx).map_err(err)?;
+        let val = sheet.cell_value(&coord).unwrap_or(CellValue::None);
+        let val_text = val.as_text().unwrap_or_default().trim().to_string();
+        if !val_text.is_empty() {
+            if val_text.eq_ignore_ascii_case(name.trim()) {
+                found_col = Some(col);
+                break;
+            }
+            candidate_headers.push(val_text);
+        }
+    }
+
+    match found_col {
+        Some(col) => {
+            let col_letter = ferroxl::cell::utils::get_column_letter(col).map_err(err)?;
+            let mut values: Vec<Value> = Vec::new();
+            for r in (header_row_idx + 1)..=max_row {
+                let coord = ferroxl::cell::utils::coordinate_from_index(col, r).map_err(err)?;
+                let val = sheet.cell_value(&coord).unwrap_or(CellValue::None);
+                values.push(json!({
+                    "cell": coord,
+                    "value": values::to_json(&val),
+                    "display": values::to_display(&val)
+                }));
+            }
+            let summary = format!(
+                "Column {} (header {:?}) in {} has {} values",
+                col_letter,
+                name,
+                sheet.title,
+                values.len()
+            );
+            Ok((
+                summary,
+                json!({
+                    "sheet": sheet.title,
+                    "column": col_letter,
+                    "header": name,
+                    "row_range": format!("{}:{}", header_row_idx + 1, max_row),
+                    "count": values.len(),
+                    "values": values
+                }),
+            ))
+        }
+        None => {
+            let needle = name.to_lowercase();
+            let mut close_matches: Vec<&String> = candidate_headers
+                .iter()
+                .filter(|h| {
+                    let h_lower = h.to_lowercase();
+                    h_lower.contains(&needle) || needle.contains(&h_lower)
+                })
+                .collect();
+            if close_matches.is_empty() {
+                close_matches = candidate_headers.iter().take(5).collect();
+            }
+            let suggestions = close_matches
+                .iter()
+                .map(|s| format!("\"{}\"", s))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "no column named {:?} found at row {}; available candidates: {}",
+                name,
+                header_row_idx,
+                if suggestions.is_empty() {
+                    "none".to_string()
+                } else {
+                    suggestions
+                }
+            ))
+        }
+    }
+}
+
+/// Perform a structural diff between two workbooks.
+pub fn diff_workbooks(workspace: &Workspace, args: &Args) -> Handled {
+    let path_a = args.require_str("path")?;
+    let path_b = args.require_str("other_path")?;
+
+    let resolved_a = workspace.resolve(&path_a)?;
+    let resolved_b = workspace.resolve(&path_b)?;
+
+    let wb_a = ferroxl::load_workbook(&resolved_a, ferroxl::LoadOptions::default()).map_err(err)?;
+    let wb_b = ferroxl::load_workbook(&resolved_b, ferroxl::LoadOptions::default()).map_err(err)?;
+
+    let sheets_a = wb_a.get_sheet_names();
+    let sheets_b = wb_b.get_sheet_names();
+
+    let mut sheets_added = Vec::new();
+    let mut sheets_removed = Vec::new();
+    let mut sheets_common = Vec::new();
+
+    for name in &sheets_b {
+        if !sheets_a.contains(name) {
+            sheets_added.push(name.clone());
+        } else {
+            sheets_common.push(name.clone());
+        }
+    }
+    for name in &sheets_a {
+        if !sheets_b.contains(name) {
+            sheets_removed.push(name.clone());
+        }
+    }
+
+    let mut sheet_diffs = Vec::new();
+    let mut total_cell_diffs = 0usize;
+    let mut total_forensic_overwrites = 0usize;
+
+    for name in &sheets_common {
+        let sheet_a = wb_a.get_sheet_by_name(name).unwrap();
+        let sheet_b = wb_b.get_sheet_by_name(name).unwrap();
+
+        let mut cells_changed = Vec::new();
+        let mut all_coords = std::collections::BTreeSet::new();
+
+        for cell in sheet_a.cells() {
+            all_coords.insert(cell.coordinate());
+        }
+        for cell in sheet_b.cells() {
+            all_coords.insert(cell.coordinate());
+        }
+
+        let mut forensic_overwrites_sheet = 0usize;
+        for coord in all_coords {
+            let val_a = sheet_a.cell_value(&coord).unwrap_or(CellValue::None);
+            let val_b = sheet_b.cell_value(&coord).unwrap_or(CellValue::None);
+            if val_a != val_b {
+                let change_type = match (&val_a, &val_b) {
+                    (CellValue::Formula(_), CellValue::Formula(_)) => "formula_modified",
+                    (CellValue::Formula(_), _) => {
+                        forensic_overwrites_sheet += 1;
+                        "formula_overwritten_with_literal"
+                    }
+                    (_, CellValue::Formula(_)) => "formula_added",
+                    _ => "value_modified",
+                };
+                cells_changed.push(json!({
+                    "cell": coord,
+                    "change_type": change_type,
+                    "before": values::to_display(&val_a),
+                    "after": values::to_display(&val_b)
+                }));
+            }
+        }
+
+        total_forensic_overwrites += forensic_overwrites_sheet;
+        total_cell_diffs += cells_changed.len();
+        if !cells_changed.is_empty() {
+            sheet_diffs.push(json!({
+                "sheet": name,
+                "changed_count": cells_changed.len(),
+                "forensic_overwrites": forensic_overwrites_sheet,
+                "changes": cells_changed.into_iter().take(50).collect::<Vec<_>>()
+            }));
+        }
+    }
+
+    let summary = if total_forensic_overwrites > 0 {
+        format!(
+            "Diff between {} and {}: {} sheet(s) added, {} removed, {} total cell change(s) [FORENSIC ALERT: {} formula(s) overwritten with hardcoded values!]",
+            path_a,
+            path_b,
+            sheets_added.len(),
+            sheets_removed.len(),
+            total_cell_diffs,
+            total_forensic_overwrites
+        )
+    } else {
+        format!(
+            "Diff between {} and {}: {} sheet(s) added, {} removed, {} total cell change(s)",
+            path_a,
+            path_b,
+            sheets_added.len(),
+            sheets_removed.len(),
+            total_cell_diffs
+        )
+    };
+
+    Ok((
+        summary,
+        json!({
+            "baseline": path_a,
+            "comparison": path_b,
+            "sheets_added": sheets_added,
+            "sheets_removed": sheets_removed,
+            "total_cell_changes": total_cell_diffs,
+            "forensic_overwrites": total_forensic_overwrites,
+            "sheet_diffs": sheet_diffs
+        }),
+    ))
+}
+
+/// Sandbox evaluation of a spreadsheet formula against the active workbook.
+pub fn evaluate_formula(workspace: &Workspace, args: &Args) -> Handled {
+    let workbook = open(workspace, args)?;
+    let index = sheet_index(&workbook, args)?;
+    let sheet = &workbook.worksheets[index];
+    let formula = args.require_str("formula")?;
+
+    let sheet_names: std::collections::BTreeMap<String, usize> = workbook
+        .worksheets
+        .iter()
+        .enumerate()
+        .map(|(at, s)| (s.title.clone(), at))
+        .collect();
+    let snapshot: Vec<std::collections::BTreeMap<String, CellValue>> = workbook
+        .worksheets
+        .iter()
+        .map(|s| {
+            s.cells()
+                .map(|cell| (cell.coordinate(), cell.internal_value().clone()))
+                .collect()
+        })
+        .collect();
+
+    struct EvalSource<'a> {
+        values: &'a [std::collections::BTreeMap<String, CellValue>],
+        titles: &'a std::collections::BTreeMap<String, usize>,
+    }
+    impl ferroxl::formula::eval::ValueSource for EvalSource<'_> {
+        fn cell(&self, sheet_name: &str, coordinate: &str) -> CellValue {
+            let at = match self.titles.get(sheet_name) {
+                Some(at) => *at,
+                None => return CellValue::Error("#REF!".to_string()),
+            };
+            self.values
+                .get(at)
+                .and_then(|cells| cells.get(coordinate))
+                .cloned()
+                .unwrap_or(CellValue::None)
+        }
+    }
+
+    let source = EvalSource {
+        values: &snapshot,
+        titles: &sheet_names,
+    };
+
+    match ferroxl::formula::eval::evaluate(&formula, &sheet.title, &source) {
+        Ok(val) => {
+            let summary = format!(
+                "Evaluated formula {:?} on {} -> {}",
+                formula,
+                sheet.title,
+                values::to_display(&val)
+            );
+            Ok((
+                summary,
+                json!({
+                    "formula": formula,
+                    "sheet": sheet.title,
+                    "value": values::to_json(&val),
+                    "display": values::to_display(&val)
+                }),
+            ))
+        }
+        Err(reason) => Err(format!("cannot evaluate {:?}: {}", formula, reason)),
+    }
+}
+
+/// Audit workbook integrity for calculation errors, cycles, and anomalies.
+pub fn audit_health(workspace: &Workspace, args: &Args) -> Handled {
+    let workbook = open(workspace, args)?;
+    let mut issues = Vec::new();
+    let mut total_errors = 0usize;
+    let mut total_cycles = 0usize;
+
+    for sheet in &workbook.worksheets {
+        if let Some(target_sheet) = args.opt_str("sheet") {
+            if sheet.title != target_sheet {
+                continue;
+            }
+        }
+
+        if let Ok(cycles) = sheet.circular_references() {
+            total_cycles += cycles.len();
+            for cycle in cycles {
+                issues.push(json!({
+                    "sheet": sheet.title,
+                    "kind": "circular_reference",
+                    "details": cycle.join(" -> ")
+                }));
+            }
+        }
+
+        for cell in sheet.cells() {
+            let is_err = match cell.internal_value() {
+                CellValue::Error(code) => Some(code.clone()),
+                CellValue::Formula(f) if f.contains("#REF!") || f.contains("#NAME?") => {
+                    Some("broken_formula_syntax".to_string())
+                }
+                _ => None,
+            };
+            if let Some(code) = is_err {
+                total_errors += 1;
+                issues.push(json!({
+                    "sheet": sheet.title,
+                    "cell": cell.coordinate(),
+                    "kind": "error_value",
+                    "code": code
+                }));
+            }
+        }
+    }
+
+    let status = if issues.is_empty() {
+        "clean"
+    } else {
+        "issues_found"
+    };
+    let summary = format!(
+        "Workbook health {}: {} error cell(s), {} circular reference(s)",
+        status, total_errors, total_cycles
+    );
+    Ok((
+        summary,
+        json!({
+            "status": status,
+            "error_count": total_errors,
+            "cycle_count": total_cycles,
+            "issues": issues
+        }),
+    ))
+}
+
+/// Recalculate all formulas in dependency order and cache computed values in <v> tags.
+pub fn recalculate_workbook(workspace: &Workspace, args: &Args) -> Handled {
+    let path = args.require_str("path")?;
+    let dry_run = args.opt_bool("dry_run", false);
+    let resolved = workspace.resolve(&path)?;
+    let mut workbook =
+        ferroxl::load_workbook(&resolved, ferroxl::LoadOptions::default()).map_err(err)?;
+
+    let recalc = workbook.recalculate();
+    let computed_count = recalc.computed_count();
+    let unresolved_count = recalc.unresolved.len();
+
+    let unresolved_details: Vec<Value> = recalc
+        .unresolved
+        .iter()
+        .map(|u| {
+            json!({
+                "sheet": u.sheet,
+                "cell": u.coordinate,
+                "formula": u.formula,
+                "reason": u.reason,
+            })
+        })
+        .collect();
+
+    if !dry_run {
+        workbook.save(&resolved).map_err(err)?;
+    }
+
+    let summary = if dry_run {
+        format!(
+            "Dry-run recalculate {}: {} formula(s) computed, {} unresolved",
+            path, computed_count, unresolved_count
+        )
+    } else {
+        format!(
+            "Recalculated and cached {}: {} formula(s) computed, {} unresolved",
+            path, computed_count, unresolved_count
+        )
+    };
+
+    Ok((
+        summary,
+        json!({
+            "path": path,
+            "dry_run": dry_run,
+            "computed_count": computed_count,
+            "unresolved_count": unresolved_count,
+            "unresolved": unresolved_details,
+        }),
+    ))
+}
+
+/// Helper to resolve column specifiers (by header text or column letter).
+fn resolve_columns(headers: &[CellValue], spec: &str) -> Result<(Vec<usize>, bool), String> {
+    let mut indices = Vec::new();
+    let mut matched_header = false;
+    for token in spec.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let mut found = None;
+        for (idx, cell) in headers.iter().enumerate() {
+            let text = values::to_display(cell).trim().to_string();
+            if text.eq_ignore_ascii_case(token) {
+                found = Some(idx);
+                matched_header = true;
+                break;
+            }
+        }
+        if let Some(idx) = found {
+            indices.push(idx);
+        } else if let Ok(col_num) = ferroxl::column_index_from_string(token) {
+            indices.push((col_num - 1) as usize);
+        } else {
+            return Err(format!(
+                "column {:?} not found in header row or as a column letter",
+                token
+            ));
+        }
+    }
+    if indices.is_empty() {
+        return Err(format!("no valid columns specified in {:?}", spec));
+    }
+    Ok((indices, matched_header))
+}
+
+fn parse_numeric_cell(cell: &CellValue) -> f64 {
+    match cell {
+        CellValue::Number(n) => *n,
+        other => {
+            let s = values::to_display(other)
+                .replace(',', "")
+                .trim()
+                .to_string();
+            s.parse::<f64>().unwrap_or(0.0)
+        }
+    }
+}
+
+/// Cross-reconcile two workbooks or sheets on composite key columns.
+pub fn reconcile_ranges(workspace: &Workspace, args: &Args) -> Handled {
+    let path_a = args.require_str("path_a")?;
+    let path_b = args.require_str("path_b")?;
+    let key_spec_a = args.require_str("key_columns_a")?;
+    let key_spec_b = args.require_str("key_columns_b")?;
+    let val_spec_a = args.opt_str("value_column_a");
+    let val_spec_b = args.opt_str("value_column_b");
+    let tolerance = args.opt_number("tolerance").unwrap_or(0.01).abs();
+
+    let resolved_a = workspace.resolve(&path_a)?;
+    let resolved_b = workspace.resolve(&path_b)?;
+
+    let wb_a = ferroxl::load_workbook(&resolved_a, ferroxl::LoadOptions::default()).map_err(err)?;
+    let wb_b = ferroxl::load_workbook(&resolved_b, ferroxl::LoadOptions::default()).map_err(err)?;
+
+    let sheet_a_name = args.opt_str("sheet_a");
+    let sheet_b_name = args.opt_str("sheet_b");
+
+    let idx_a = match &sheet_a_name {
+        Some(name) => wb_a
+            .get_index(name)
+            .ok_or_else(|| unknown_sheet(&wb_a, name))?,
+        None => 0,
+    };
+    let idx_b = match &sheet_b_name {
+        Some(name) => wb_b
+            .get_index(name)
+            .ok_or_else(|| unknown_sheet(&wb_b, name))?,
+        None => 0,
+    };
+
+    let sheet_a = &wb_a.worksheets[idx_a];
+    let sheet_b = &wb_b.worksheets[idx_b];
+
+    let range_a = match args.opt_str("range_a") {
+        Some(r) => r,
+        None => sheet_a.calculate_dimension().map_err(err)?,
+    };
+    let range_b = match args.opt_str("range_b") {
+        Some(r) => r,
+        None => sheet_b.calculate_dimension().map_err(err)?,
+    };
+
+    let rows_a = sheet_a.range_values(&range_a).map_err(err)?;
+    let rows_b = sheet_b.range_values(&range_b).map_err(err)?;
+
+    if rows_a.is_empty() {
+        return Err(format!("range {} in {} contains no data", range_a, path_a));
+    }
+    if rows_b.is_empty() {
+        return Err(format!("range {} in {} contains no data", range_b, path_b));
+    }
+
+    let (keys_a, header_match_a) = resolve_columns(&rows_a[0], &key_spec_a)?;
+    let (keys_b, header_match_b) = resolve_columns(&rows_b[0], &key_spec_b)?;
+
+    if keys_a.len() != keys_b.len() {
+        return Err(format!(
+            "key columns count mismatch: {} has {} key(s), {} has {} key(s)",
+            path_a,
+            keys_a.len(),
+            path_b,
+            keys_b.len()
+        ));
+    }
+
+    let val_col_a = match &val_spec_a {
+        Some(spec) => Some(resolve_columns(&rows_a[0], spec)?.0[0]),
+        None => None,
+    };
+    let val_col_b = match &val_spec_b {
+        Some(spec) => Some(resolve_columns(&rows_b[0], spec)?.0[0]),
+        None => None,
+    };
+
+    let start_row_a = if header_match_a { 1 } else { 0 };
+    let start_row_b = if header_match_b { 1 } else { 0 };
+
+    // Build records for A
+    let mut map_a: std::collections::BTreeMap<String, (usize, f64, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    for (offset, row) in rows_a.iter().skip(start_row_a).enumerate() {
+        let key_parts: Vec<String> = keys_a
+            .iter()
+            .map(|&k| {
+                row.get(k)
+                    .map(values::to_display)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        let composite_key = key_parts.join(" | ");
+        if composite_key.is_empty() || key_parts.iter().all(|p| p.is_empty()) {
+            continue;
+        }
+        let val = val_col_a
+            .and_then(|c| row.get(c))
+            .map(parse_numeric_cell)
+            .unwrap_or(0.0);
+        map_a.insert(composite_key, (start_row_a + offset + 1, val, key_parts));
+    }
+
+    // Build records for B
+    let mut map_b: std::collections::BTreeMap<String, (usize, f64, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    for (offset, row) in rows_b.iter().skip(start_row_b).enumerate() {
+        let key_parts: Vec<String> = keys_b
+            .iter()
+            .map(|&k| {
+                row.get(k)
+                    .map(values::to_display)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        let composite_key = key_parts.join(" | ");
+        if composite_key.is_empty() || key_parts.iter().all(|p| p.is_empty()) {
+            continue;
+        }
+        let val = val_col_b
+            .and_then(|c| row.get(c))
+            .map(parse_numeric_cell)
+            .unwrap_or(0.0);
+        map_b.insert(composite_key, (start_row_b + offset + 1, val, key_parts));
+    }
+
+    let mut matched_samples = Vec::new();
+    let mut zero_variance_count = 0usize;
+    let mut discrepancies = Vec::new();
+    let mut missing_in_b = Vec::new();
+    let mut missing_in_a = Vec::new();
+
+    let has_value_comparison = val_col_a.is_some() && val_col_b.is_some();
+
+    for (key, (row_a, val_a, _)) in &map_a {
+        if let Some((row_b, val_b, _)) = map_b.get(key) {
+            if has_value_comparison {
+                let diff = val_b - val_a;
+                if diff.abs() <= tolerance {
+                    zero_variance_count += 1;
+                    if matched_samples.len() < 20 {
+                        matched_samples.push(json!({
+                            "key": key,
+                            "baseline_row": row_a,
+                            "comparison_row": row_b,
+                            "value": val_a,
+                        }));
+                    }
+                } else {
+                    discrepancies.push(json!({
+                        "key": key,
+                        "baseline_row": row_a,
+                        "comparison_row": row_b,
+                        "baseline_value": val_a,
+                        "comparison_value": val_b,
+                        "variance": diff,
+                    }));
+                }
+            } else {
+                zero_variance_count += 1;
+                if matched_samples.len() < 20 {
+                    matched_samples.push(json!({
+                        "key": key,
+                        "baseline_row": row_a,
+                        "comparison_row": row_b,
+                    }));
+                }
+            }
+        } else {
+            missing_in_b.push(json!({
+                "key": key,
+                "baseline_row": row_a,
+                "baseline_value": val_a,
+            }));
+        }
+    }
+
+    for (key, (row_b, val_b, _)) in &map_b {
+        if !map_a.contains_key(key) {
+            missing_in_a.push(json!({
+                "key": key,
+                "comparison_row": row_b,
+                "comparison_value": val_b,
+            }));
+        }
+    }
+
+    let total_baseline = map_a.len();
+    let total_comparison = map_b.len();
+    let total_matched = zero_variance_count + discrepancies.len();
+    let agreement_pct = if total_matched > 0 {
+        (zero_variance_count as f64 / total_matched as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let summary = format!(
+        "Reconciliation of {} vs {}: {} matched ({:.1}% match rate), {} value discrepancies, {} missing in comparison ({}), {} missing in baseline ({})",
+        path_a, path_b, zero_variance_count, agreement_pct, discrepancies.len(), missing_in_b.len(), path_b, missing_in_a.len(), path_a
+    );
+
+    Ok((
+        summary,
+        json!({
+            "baseline": path_a,
+            "comparison": path_b,
+            "total_baseline_records": total_baseline,
+            "total_comparison_records": total_comparison,
+            "matched_zero_variance_count": zero_variance_count,
+            "discrepancy_count": discrepancies.len(),
+            "missing_in_comparison_count": missing_in_b.len(),
+            "missing_in_baseline_count": missing_in_a.len(),
+            "discrepancies": discrepancies.into_iter().take(100).collect::<Vec<_>>(),
+            "missing_in_comparison": missing_in_b.into_iter().take(100).collect::<Vec<_>>(),
+            "missing_in_baseline": missing_in_a.into_iter().take(100).collect::<Vec<_>>(),
+            "matched_samples": matched_samples,
+        }),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,5 +1595,179 @@ mod tests {
         let error = read_cells(&workspace, &args).unwrap_err();
         assert!(error.contains("Ghost"), "{error}");
         assert!(error.contains("Data"), "{error}");
+    }
+
+    #[test]
+    fn read_range_markdown_renders_table() {
+        let workspace = testing::workspace();
+        let args = Args::new(&json!({ "path": "report.xlsx", "range": "A1:B3" }));
+        let (summary, payload) = read_range_markdown(&workspace, &args).unwrap();
+        assert!(summary.contains("Markdown table"), "{summary}");
+        assert!(payload["markdown"].as_str().unwrap().contains("| --- |"));
+    }
+
+    #[test]
+    fn get_column_by_header_finds_column_and_reports_candidates_on_error() {
+        let workspace = testing::workspace();
+        let args_ok = Args::new(&json!({ "path": "report.xlsx", "name": "alpha" }));
+        let (summary, payload) = get_column_by_header(&workspace, &args_ok).unwrap();
+        assert_eq!(payload["column"], json!("A"));
+        assert!(summary.contains("Column A"), "{summary}");
+
+        let args_bad = Args::new(&json!({ "path": "report.xlsx", "name": "alfa" }));
+        let err = get_column_by_header(&workspace, &args_bad).unwrap_err();
+        assert!(err.contains("candidates"), "{err}");
+    }
+
+    #[test]
+    fn diff_workbooks_detects_structural_differences() {
+        let workspace = testing::workspace();
+        let args = Args::new(&json!({ "path": "report.xlsx", "other_path": "chain.xlsx" }));
+        let (summary, payload) = diff_workbooks(&workspace, &args).unwrap();
+        assert!(summary.contains("Diff between"), "{summary}");
+        assert!(
+            !payload["sheets_added"].as_array().unwrap().is_empty()
+                || !payload["sheets_removed"].as_array().unwrap().is_empty()
+        );
+    }
+
+    #[test]
+    fn evaluate_formula_computes_in_sandbox() {
+        let workspace = testing::workspace();
+        let args = Args::new(&json!({ "path": "report.xlsx", "formula": "=SUM(10, 25)" }));
+        let (summary, payload) = evaluate_formula(&workspace, &args).unwrap();
+        assert!(summary.contains("35"), "{summary}");
+        assert_eq!(payload["value"]["value"], json!(35.0));
+    }
+
+    #[test]
+    fn audit_health_inspects_clean_workbook() {
+        let workspace = testing::workspace();
+        let args = Args::new(&json!({ "path": "report.xlsx" }));
+        let (summary, payload) = audit_health(&workspace, &args).unwrap();
+        assert!(summary.contains("Workbook health clean"), "{summary}");
+        assert_eq!(payload["status"], json!("clean"));
+    }
+
+    #[test]
+    fn recalculate_workbook_computes_and_caches_values() {
+        let workspace = testing::empty_workspace("recalc");
+        let mut wb = ferroxl::Workbook::new();
+        let sheet = wb.active_sheet_mut().unwrap();
+        sheet.set("A1", ferroxl::CellValue::Number(10.0)).unwrap();
+        sheet.set("A2", ferroxl::CellValue::Number(20.0)).unwrap();
+        sheet
+            .set("A3", ferroxl::CellValue::formula("=SUM(A1:A2)"))
+            .unwrap();
+        workspace.save(wb, "test_recalc.xlsx").unwrap();
+
+        let args = Args::new(&json!({ "path": "test_recalc.xlsx" }));
+        let (summary, payload) = recalculate_workbook(&workspace, &args).unwrap();
+        assert!(summary.contains("1 formula(s) computed"), "{summary}");
+        assert_eq!(payload["computed_count"], json!(1));
+        assert_eq!(payload["unresolved_count"], json!(0));
+
+        // Read back and verify cached value
+        let reloaded = workspace
+            .load("test_recalc.xlsx", ferroxl::LoadOptions::default())
+            .unwrap();
+        assert_eq!(
+            reloaded.cached_value("Sheet1", "A3"),
+            Some(&ferroxl::CellValue::Number(30.0))
+        );
+    }
+
+    #[test]
+    fn diff_workbooks_flags_forensic_formula_overwrites() {
+        let workspace = testing::empty_workspace("forensic_diff");
+        let mut wb_a = ferroxl::Workbook::new();
+        let sheet_a = wb_a.active_sheet_mut().unwrap();
+        sheet_a.set("A1", ferroxl::CellValue::Number(10.0)).unwrap();
+        sheet_a
+            .set("A2", ferroxl::CellValue::formula("=A1*2"))
+            .unwrap();
+        workspace.save(wb_a, "wb_a.xlsx").unwrap();
+
+        let mut wb_b = ferroxl::Workbook::new();
+        let sheet_b = wb_b.active_sheet_mut().unwrap();
+        sheet_b.set("A1", ferroxl::CellValue::Number(10.0)).unwrap();
+        // Overwrite formula with hardcoded literal
+        sheet_b.set("A2", ferroxl::CellValue::Number(25.0)).unwrap();
+        workspace.save(wb_b, "wb_b.xlsx").unwrap();
+
+        let args = Args::new(&json!({ "path": "wb_a.xlsx", "other_path": "wb_b.xlsx" }));
+        let (summary, payload) = diff_workbooks(&workspace, &args).unwrap();
+        assert!(summary.contains("FORENSIC ALERT"), "{summary}");
+        assert_eq!(payload["forensic_overwrites"], json!(1));
+        assert_eq!(
+            payload["sheet_diffs"][0]["changes"][0]["change_type"],
+            json!("formula_overwritten_with_literal")
+        );
+    }
+
+    #[test]
+    fn reconcile_ranges_matches_records_and_detects_discrepancies() {
+        let workspace = testing::empty_workspace("recon");
+        // Create baseline (e.g. GSTR-2B)
+        let mut wb_a = ferroxl::Workbook::new();
+        let s_a = wb_a.active_sheet_mut().unwrap();
+        s_a.set("A1", ferroxl::CellValue::text("Invoice_No"))
+            .unwrap();
+        s_a.set("B1", ferroxl::CellValue::text("GSTIN")).unwrap();
+        s_a.set("C1", ferroxl::CellValue::text("Taxable_Amount"))
+            .unwrap();
+        s_a.set("A2", ferroxl::CellValue::text("INV-001")).unwrap();
+        s_a.set("B2", ferroxl::CellValue::text("07AAAAA0000A1Z5"))
+            .unwrap();
+        s_a.set("C2", ferroxl::CellValue::Number(1000.0)).unwrap();
+        s_a.set("A3", ferroxl::CellValue::text("INV-002")).unwrap();
+        s_a.set("B3", ferroxl::CellValue::text("07AAAAA0000A1Z5"))
+            .unwrap();
+        s_a.set("C3", ferroxl::CellValue::Number(2000.0)).unwrap();
+        s_a.set("A4", ferroxl::CellValue::text("INV-003")).unwrap();
+        s_a.set("B4", ferroxl::CellValue::text("07AAAAA0000A1Z5"))
+            .unwrap();
+        s_a.set("C4", ferroxl::CellValue::Number(3000.0)).unwrap();
+        workspace.save(wb_a, "gstr2b.xlsx").unwrap();
+
+        // Create comparison (e.g. Purchase Register)
+        let mut wb_b = ferroxl::Workbook::new();
+        let s_b = wb_b.active_sheet_mut().unwrap();
+        s_b.set("A1", ferroxl::CellValue::text("Bill_No")).unwrap();
+        s_b.set("B1", ferroxl::CellValue::text("Party_GSTIN"))
+            .unwrap();
+        s_b.set("C1", ferroxl::CellValue::text("Amount")).unwrap();
+        // Exact match
+        s_b.set("A2", ferroxl::CellValue::text("INV-001")).unwrap();
+        s_b.set("B2", ferroxl::CellValue::text("07AAAAA0000A1Z5"))
+            .unwrap();
+        s_b.set("C2", ferroxl::CellValue::Number(1000.0)).unwrap();
+        // Discrepancy in amount
+        s_b.set("A3", ferroxl::CellValue::text("INV-002")).unwrap();
+        s_b.set("B3", ferroxl::CellValue::text("07AAAAA0000A1Z5"))
+            .unwrap();
+        s_b.set("C3", ferroxl::CellValue::Number(1995.0)).unwrap();
+        // INV-003 is missing in Purchase Register, and INV-004 is extra
+        s_b.set("A4", ferroxl::CellValue::text("INV-004")).unwrap();
+        s_b.set("B4", ferroxl::CellValue::text("07BBBBB0000B1Z6"))
+            .unwrap();
+        s_b.set("C4", ferroxl::CellValue::Number(4000.0)).unwrap();
+        workspace.save(wb_b, "books.xlsx").unwrap();
+
+        let args = Args::new(&json!({
+            "path_a": "gstr2b.xlsx",
+            "path_b": "books.xlsx",
+            "key_columns_a": "Invoice_No,GSTIN",
+            "key_columns_b": "Bill_No,Party_GSTIN",
+            "value_column_a": "Taxable_Amount",
+            "value_column_b": "Amount",
+            "tolerance": 0.05
+        }));
+        let (summary, payload) = reconcile_ranges(&workspace, &args).unwrap();
+        assert!(summary.contains("Reconciliation of"), "{summary}");
+        assert_eq!(payload["matched_zero_variance_count"], json!(1));
+        assert_eq!(payload["discrepancy_count"], json!(1));
+        assert_eq!(payload["missing_in_comparison_count"], json!(1));
+        assert_eq!(payload["missing_in_baseline_count"], json!(1));
     }
 }

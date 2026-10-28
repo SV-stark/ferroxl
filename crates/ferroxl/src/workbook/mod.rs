@@ -250,6 +250,8 @@ pub struct Workbook {
     pub drawings: Vec<usize>,
     /// Workbook-level relationships.
     pub relationships: Vec<crate::worksheet::relationship::Relationship>,
+    /// Whether to automatically recalculate formulas before saving or serialising to bytes.
+    pub recalculate_on_save: bool,
 }
 
 impl Default for Workbook {
@@ -282,6 +284,7 @@ impl Workbook {
             style_properties: None,
             drawings: Vec::new(),
             relationships: Vec::new(),
+            recalculate_on_save: false,
         };
         if let Ok(mut sheet) = Worksheet::with_title("", 0) {
             sheet.context = context;
@@ -546,7 +549,7 @@ impl Workbook {
             .enumerate()
             .map(|(at, sheet)| (sheet.title.clone(), at))
             .collect();
-        let snapshot: Vec<BTreeMap<String, CellValue>> = self
+        let mut snapshot: Vec<BTreeMap<String, CellValue>> = self
             .worksheets
             .iter()
             .map(|sheet| {
@@ -557,48 +560,64 @@ impl Workbook {
             })
             .collect();
 
-        let source = Snapshot {
-            values: &snapshot,
-            titles: &index,
-        };
-
-        for sheet in self.worksheets.iter_mut() {
+        let mut pending: Vec<(usize, String, String, String)> = Vec::new();
+        for (sheet_idx, sheet) in self.worksheets.iter().enumerate() {
             let title = sheet.title.clone();
-            let formulas: Vec<(String, String)> = sheet
-                .cells()
-                .filter_map(|cell| match cell.internal_value() {
-                    CellValue::Formula(text) => Some((cell.coordinate(), text.to_string())),
-                    _ => None,
-                })
-                .collect();
-
-            let mut computed = BTreeMap::new();
-            for (coordinate, formula) in formulas {
-                match crate::formula::eval::evaluate(&formula, &title, &source) {
-                    Ok(value) => {
-                        sheet.set_cached_value(&coordinate, value.clone());
-                        computed.insert(coordinate, value);
-                    }
-                    Err(reason) => {
-                        // Any value this cell had is now stale, so it goes rather than staying
-                        // to be read as though it were current.
-                        sheet.clear_cached_value(&coordinate);
-                        report.unresolved.push(Unresolved {
-                            sheet: title.clone(),
-                            coordinate,
-                            formula,
-                            reason,
-                        });
-                    }
+            for cell in sheet.cells() {
+                if let CellValue::Formula(text) = cell.internal_value() {
+                    pending.push((sheet_idx, title.clone(), cell.coordinate(), text.clone()));
                 }
-            }
-            if !computed.is_empty() {
-                report.computed.insert(title, computed);
             }
         }
 
-        // Excel recomputes on open, so a value this method got wrong is corrected before anyone
-        // sees it in Excel -- and never written back.
+        let mut computed_per_sheet: BTreeMap<String, BTreeMap<String, CellValue>> = BTreeMap::new();
+        let mut max_passes = 50;
+        while max_passes > 0 && !pending.is_empty() {
+            max_passes -= 1;
+            let mut still_pending = Vec::new();
+            let mut progress = false;
+
+            for (sheet_idx, title, coordinate, formula) in pending {
+                let source = Snapshot {
+                    values: &snapshot,
+                    titles: &index,
+                };
+                match crate::formula::eval::evaluate(&formula, &title, &source) {
+                    Ok(value) => {
+                        self.worksheets[sheet_idx].set_cached_value(&coordinate, value.clone());
+                        snapshot[sheet_idx].insert(coordinate.clone(), value.clone());
+                        computed_per_sheet
+                            .entry(title)
+                            .or_default()
+                            .insert(coordinate, value);
+                        progress = true;
+                    }
+                    Err(reason) => {
+                        still_pending.push((sheet_idx, title, coordinate, formula, reason));
+                    }
+                }
+            }
+
+            if !progress {
+                for (sheet_idx, title, coordinate, formula, reason) in still_pending {
+                    self.worksheets[sheet_idx].clear_cached_value(&coordinate);
+                    report.unresolved.push(Unresolved {
+                        sheet: title,
+                        coordinate,
+                        formula,
+                        reason,
+                    });
+                }
+                break;
+            }
+
+            pending = still_pending
+                .into_iter()
+                .map(|(idx, t, c, f, _)| (idx, t, c, f))
+                .collect();
+        }
+
+        report.computed = computed_per_sheet;
         self.calculation.full_calc_on_load = Some(true);
         report
     }
@@ -664,15 +683,37 @@ impl Workbook {
     /// This is the Rust spelling of `Workbook.save` in the Python original. The workbook
     /// is consumed because the writer takes ownership of it, which keeps a single
     /// definition of what "saving" does.
-    pub fn save(self, path: impl AsRef<std::path::Path>) -> Result<()> {
+    pub fn save(mut self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        if self.recalculate_on_save {
+            self.recalculate();
+        }
         crate::writer::save_workbook(self, path)
     }
 
     /// Serialise the workbook to the package bytes without touching the filesystem.
     ///
     /// Useful for a web service that streams the download straight into a response.
-    pub fn to_bytes(self) -> Result<Vec<u8>> {
+    pub fn to_bytes(mut self) -> Result<Vec<u8>> {
+        if self.recalculate_on_save {
+            self.recalculate();
+        }
         crate::writer::save_virtual_workbook(self)
+    }
+
+    /// Enable or disable automatic formula recalculation when saving.
+    pub fn set_recalculate_on_save(&mut self, enabled: bool) -> &mut Self {
+        self.recalculate_on_save = enabled;
+        self
+    }
+
+    /// Recalculate all formulas and save the workbook, returning the recalculation report.
+    pub fn save_with_recalculate(
+        mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Recalculation> {
+        let report = self.recalculate();
+        self.save(path)?;
+        Ok(report)
     }
 
     /// The serial offset for the current date system.
@@ -793,6 +834,20 @@ impl ValueSource for Snapshot<'_> {
             .and_then(|cells| cells.get(coordinate))
             .cloned()
             .unwrap_or(CellValue::None)
+    }
+
+    fn max_row(&self, sheet: &str) -> Option<u32> {
+        let at = self.titles.get(sheet)?;
+        let map = self.values.get(*at)?;
+        let mut max = 1u32;
+        for coord in map.keys() {
+            if let Ok((_col, row)) = crate::cell::utils::coordinate_from_string(coord) {
+                if row > max {
+                    max = row;
+                }
+            }
+        }
+        Some(max)
     }
 }
 

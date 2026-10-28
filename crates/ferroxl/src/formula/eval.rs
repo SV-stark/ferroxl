@@ -32,19 +32,28 @@ use std::collections::BTreeMap;
 /// then produce nothing.
 pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "ABS",
-    "AVERAGE",
     "AND",
+    "AVERAGE",
+    "CHOOSE",
     "CONCAT",
     "CONCATENATE",
     "COUNT",
     "COUNTA",
+    "COUNTIF",
+    "COUNTIFS",
     "FALSE",
     "IF",
     "IFERROR",
+    "INDEX",
     "INT",
+    "ISBLANK",
+    "ISERROR",
+    "ISNUMBER",
+    "ISTEXT",
     "LEFT",
     "LEN",
     "LOWER",
+    "MATCH",
     "MAX",
     "MIN",
     "MOD",
@@ -59,9 +68,13 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "SIGN",
     "SQRT",
     "SUM",
+    "SUMIF",
+    "SUMIFS",
     "TRIM",
     "TRUE",
     "UPPER",
+    "VLOOKUP",
+    "XLOOKUP",
 ];
 
 /// Whether this module can evaluate a formula naming `name`.
@@ -72,7 +85,7 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
 ///
 /// ```
 /// assert!(ferroxl::formula::supports("SUM"));
-/// assert!(!ferroxl::formula::supports("VLOOKUP"));
+/// assert!(!ferroxl::formula::supports("WEBSERVICE"));
 /// ```
 pub fn supports(name: &str) -> bool {
     let wanted = name.trim().to_uppercase();
@@ -139,14 +152,23 @@ impl Recalculation {
 enum Resolved {
     /// A single cell's value.
     Single(CellValue),
-    /// A range's values, in reading order.
-    Range(Vec<CellValue>),
+    /// A range's values, in reading order with its 2D dimensions.
+    Range {
+        values: Vec<CellValue>,
+        cols: usize,
+        rows: usize,
+    },
 }
 
 /// Reads cells for the evaluator.
 pub trait ValueSource {
     /// The value of one cell, or blank if it is empty or absent.
     fn cell(&self, sheet: &str, coordinate: &str) -> CellValue;
+
+    /// The maximum row index on this sheet, used to clip whole-column references.
+    fn max_row(&self, _sheet: &str) -> Option<u32> {
+        None
+    }
 }
 
 /// Evaluates `formula` as it would be evaluated in `sheet`.
@@ -263,6 +285,29 @@ fn tokenize(input: &str) -> std::result::Result<Vec<Token>, String> {
                 }
                 tokens.push(Token::Text(text));
             }
+            '\'' => {
+                let mut sheet_name = String::new();
+                at += 1;
+                loop {
+                    match chars.get(at) {
+                        None => return Err("unterminated sheet name in formula".to_string()),
+                        Some('\'') => {
+                            if chars.get(at + 1) == Some(&'\'') {
+                                sheet_name.push('\'');
+                                at += 2;
+                            } else {
+                                at += 1;
+                                break;
+                            }
+                        }
+                        Some(other) => {
+                            sheet_name.push(*other);
+                            at += 1;
+                        }
+                    }
+                }
+                tokens.push(Token::Name(sheet_name));
+            }
             '#' => {
                 let start = at;
                 while at < chars.len() && (chars[at].is_ascii_alphanumeric() || chars[at] == '!') {
@@ -337,11 +382,20 @@ const ERROR_CODES: [&str; 7] = [
 ];
 
 fn is_name_start(ch: char) -> bool {
-    ch.is_ascii_alphabetic() || ch == '_' || ch == '\\' || ch == '$'
+    ch.is_alphabetic() || ch == '_' || ch == '\\' || ch == '$'
 }
 
 fn is_name_part(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '\\' || ch == '$'
+    ch.is_alphanumeric() || ch == '_' || ch == '.' || ch == '\\' || ch == '$'
+}
+
+/// Whether `word` is a bare column reference like `A` or `XFD`.
+fn looks_like_column_reference(word: &str) -> bool {
+    let letters: String = word.chars().filter(|c| *c != '$').collect();
+    if letters.is_empty() || letters.len() > 3 {
+        return false;
+    }
+    letters.chars().all(|c| c.is_ascii_alphabetic())
 }
 
 /// Whether `word` reads as `A1` rather than as a name.
@@ -576,7 +630,11 @@ impl Parser {
             let mut range = format!("{body}:{second}");
             // A whole-row or whole-column range names cells this module does not enumerate, so
             // it is reported rather than silently reading one row.
-            if range.contains(':') && range.split(':').any(|side| !looks_like_reference(side)) {
+            if range.contains(':')
+                && range
+                    .split(':')
+                    .any(|side| !looks_like_reference(side) && !looks_like_column_reference(side))
+            {
                 range.push(' ');
             }
             return Some(Node::Reference(sheet, range));
@@ -629,7 +687,7 @@ fn eval(
                 Resolved::Single(value) => Ok(readable(value)),
                 // A range where a single value is needed takes the first cell, which is what
                 // Excel's implicit intersection does for a one-row range.
-                Resolved::Range(mut values) => Ok(if values.is_empty() {
+                Resolved::Range { mut values, .. } => Ok(if values.is_empty() {
                     CellValue::None
                 } else {
                     values.remove(0)
@@ -665,20 +723,38 @@ fn resolve(
         Some((start, end)) => (start, Some(end)),
         None => (body, None),
     };
-    let start = normalise_reference(start)?;
     match end {
-        None => Ok(Resolved::Single(readable(source.cell(sheet, &start)))),
+        None => {
+            let start = normalise_reference(start)?;
+            Ok(Resolved::Single(readable(source.cell(sheet, &start))))
+        }
         Some(end) => {
+            let start_clean: String = start.chars().filter(|c| *c != '$').collect();
+            let end_clean: String = end.chars().filter(|c| *c != '$').collect();
+            let (start_coord, end_coord) = if looks_like_column_reference(&start_clean)
+                && looks_like_column_reference(&end_clean)
+            {
+                let max = source.max_row(sheet).unwrap_or(100).max(1);
+                (
+                    format!("{}1", start_clean.to_uppercase()),
+                    format!("{}{max}", end_clean.to_uppercase()),
+                )
+            } else {
+                (normalise_reference(start)?, normalise_reference(end)?)
+            };
+
             let range = crate::worksheet::cell_range::CellRange::parse(&format!(
-                "{start}:{}",
-                normalise_reference(end)?
+                "{start_coord}:{end_coord}"
             ))
             .map_err(|error| format!("cannot read the range {body:?}: {error}"))?;
+            let (min_col, min_row, max_col, max_row) = range.bounds();
+            let cols = (max_col - min_col + 1) as usize;
+            let rows = (max_row - min_row + 1) as usize;
             let mut values = Vec::new();
             for coordinate in range.cells().map_err(|error| error.to_string())? {
                 values.push(readable(source.cell(sheet, &coordinate)));
             }
-            Ok(Resolved::Range(values))
+            Ok(Resolved::Range { values, cols, rows })
         }
     }
 }
@@ -886,7 +962,7 @@ fn argument_values(
             Node::Reference(reference_sheet, body) => {
                 match resolve(reference_sheet.as_deref().unwrap_or(sheet), body, source)? {
                     Resolved::Single(value) => values.push(value),
-                    Resolved::Range(range) => values.extend(range),
+                    Resolved::Range { values: range, .. } => values.extend(range),
                 }
             }
             other => values.push(eval(other, sheet, source)?),
@@ -917,7 +993,7 @@ fn aggregate_numbers(
                             numbers.push(number);
                         }
                     }
-                    Resolved::Range(values) => {
+                    Resolved::Range { values, .. } => {
                         for value in values {
                             if let CellValue::Number(number) = value {
                                 numbers.push(number);
@@ -948,6 +1024,15 @@ fn call_function(
         "IF" => return call_if(arguments, sheet, source),
         "IFERROR" => return call_iferror(arguments, sheet, source),
         "AND" | "OR" => return call_and_or(name, arguments, sheet, source),
+        "CHOOSE" => return call_choose(arguments, sheet, source),
+        "INDEX" => return call_index(arguments, sheet, source),
+        "MATCH" => return call_match(arguments, sheet, source),
+        "VLOOKUP" => return call_vlookup(arguments, sheet, source),
+        "XLOOKUP" => return call_xlookup(arguments, sheet, source),
+        "SUMIF" => return call_sumif(arguments, sheet, source),
+        "SUMIFS" => return call_sumifs(arguments, sheet, source),
+        "COUNTIF" => return call_countif(arguments, sheet, source),
+        "COUNTIFS" => return call_countifs(arguments, sheet, source),
         _ => {}
     }
 
@@ -1123,8 +1208,626 @@ fn call_function(
         }
         "TRUE" => Ok(CellValue::Bool(true)),
         "FALSE" => Ok(CellValue::Bool(false)),
+        "ISBLANK" => {
+            let values = argument_values(arguments, sheet, source)?;
+            let first = values.first().unwrap_or(&CellValue::None);
+            Ok(CellValue::Bool(first.is_empty()))
+        }
+        "ISNUMBER" => {
+            let values = argument_values(arguments, sheet, source)?;
+            let first = values.first().unwrap_or(&CellValue::None);
+            Ok(CellValue::Bool(matches!(first, CellValue::Number(_))))
+        }
+        "ISTEXT" => {
+            let values = argument_values(arguments, sheet, source)?;
+            let first = values.first().unwrap_or(&CellValue::None);
+            Ok(CellValue::Bool(matches!(first, CellValue::Text(_))))
+        }
+        "ISERROR" => {
+            let values = argument_values(arguments, sheet, source)?;
+            let first = values.first().unwrap_or(&CellValue::None);
+            Ok(CellValue::Bool(is_error(first)))
+        }
         other => Err(format!("unsupported function {other}()")),
     }
+}
+
+fn resolve_range(
+    node: &Node,
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<(Vec<CellValue>, usize, usize), Reason> {
+    match node {
+        Node::Reference(ref_sheet, body) => {
+            let target_sheet = ref_sheet.as_deref().unwrap_or(sheet);
+            match resolve(target_sheet, body, source)? {
+                Resolved::Single(val) => Ok((vec![val], 1, 1)),
+                Resolved::Range { values, cols, rows } => Ok((values, cols, rows)),
+            }
+        }
+        other => {
+            let val = eval(other, sheet, source)?;
+            Ok((vec![val], 1, 1))
+        }
+    }
+}
+
+fn values_equal(a: &CellValue, b: &CellValue) -> bool {
+    match (a, b) {
+        (CellValue::Number(x), CellValue::Number(y)) => (x - y).abs() < 1e-12,
+        (CellValue::Text(x), CellValue::Text(y)) => x.eq_ignore_ascii_case(y),
+        (CellValue::Bool(x), CellValue::Bool(y)) => x == y,
+        (CellValue::None, CellValue::None) => true,
+        (CellValue::Number(x), CellValue::Text(y)) | (CellValue::Text(y), CellValue::Number(x)) => {
+            if let Ok(yn) = y.trim().parse::<f64>() {
+                (x - yn).abs() < 1e-12
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn call_choose(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 2 {
+        return Err("CHOOSE() needs an index and at least one choice".to_string());
+    }
+    let index_val = eval(&arguments[0], sheet, source)?;
+    let index = to_number(&index_val)? as i64;
+    if index < 1 || index as usize >= arguments.len() {
+        return Ok(error_value("#VALUE!"));
+    }
+    eval(&arguments[index as usize], sheet, source)
+}
+
+fn call_index(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 2 {
+        return Err("INDEX() needs at least a range and a row number".to_string());
+    }
+    let (values, cols, rows) = resolve_range(&arguments[0], sheet, source)?;
+    let row_val = eval(&arguments[1], sheet, source)?;
+    let row_num = to_number(&row_val)? as i64;
+    let col_num = if arguments.len() >= 3 {
+        let col_val = eval(&arguments[2], sheet, source)?;
+        to_number(&col_val)? as i64
+    } else if rows == 1 && cols > 1 {
+        row_num
+    } else {
+        1
+    };
+    let actual_row = if rows == 1 && cols > 1 && arguments.len() < 3 {
+        1
+    } else {
+        row_num
+    };
+    let actual_col = col_num;
+
+    if actual_row < 1 || actual_row as usize > rows || actual_col < 1 || actual_col as usize > cols
+    {
+        return Ok(error_value("#REF!"));
+    }
+    let idx = (actual_row as usize - 1) * cols + (actual_col as usize - 1);
+    Ok(values.get(idx).cloned().unwrap_or(CellValue::None))
+}
+
+fn call_match(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 2 {
+        return Err("MATCH() needs a lookup value and lookup array".to_string());
+    }
+    let lookup_val = eval(&arguments[0], sheet, source)?;
+    let (values, cols, rows) = resolve_range(&arguments[1], sheet, source)?;
+    if cols > 1 && rows > 1 {
+        return Ok(error_value("#N/A"));
+    }
+    let match_type = if arguments.len() >= 3 {
+        let m_val = eval(&arguments[2], sheet, source)?;
+        to_number(&m_val)? as i64
+    } else {
+        1
+    };
+
+    if match_type == 0 {
+        for (idx, val) in values.iter().enumerate() {
+            if values_equal(&lookup_val, val) {
+                return Ok(CellValue::Number((idx + 1) as f64));
+            }
+        }
+        Ok(error_value("#N/A"))
+    } else if match_type == 1 {
+        let mut last_match = None;
+        let target = to_number(&lookup_val)?;
+        for (idx, val) in values.iter().enumerate() {
+            if let Ok(num) = to_number(val) {
+                if num <= target {
+                    last_match = Some(idx + 1);
+                } else {
+                    break;
+                }
+            }
+        }
+        match last_match {
+            Some(idx) => Ok(CellValue::Number(idx as f64)),
+            None => Ok(error_value("#N/A")),
+        }
+    } else if match_type == -1 {
+        let mut last_match = None;
+        let target = to_number(&lookup_val)?;
+        for (idx, val) in values.iter().enumerate() {
+            if let Ok(num) = to_number(val) {
+                if num >= target {
+                    last_match = Some(idx + 1);
+                } else {
+                    break;
+                }
+            }
+        }
+        match last_match {
+            Some(idx) => Ok(CellValue::Number(idx as f64)),
+            None => Ok(error_value("#N/A")),
+        }
+    } else {
+        Ok(error_value("#N/A"))
+    }
+}
+
+fn call_vlookup(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 {
+        return Err("VLOOKUP() needs lookup_value, table_array, and col_index".to_string());
+    }
+    let lookup_val = eval(&arguments[0], sheet, source)?;
+    let (values, cols, rows) = resolve_range(&arguments[1], sheet, source)?;
+    let col_val = eval(&arguments[2], sheet, source)?;
+    let col_index = to_number(&col_val)? as i64;
+    if col_index < 1 || col_index as usize > cols {
+        return Ok(error_value("#REF!"));
+    }
+
+    let approximate = if arguments.len() >= 4 {
+        let flag_val = eval(&arguments[3], sheet, source)?;
+        to_bool(&flag_val)?.unwrap_or(true)
+    } else {
+        true
+    };
+
+    let col_offset = col_index as usize - 1;
+    if !approximate {
+        // Exact match
+        for r in 0..rows {
+            let key = &values[r * cols];
+            if values_equal(&lookup_val, key) {
+                return Ok(values[r * cols + col_offset].clone());
+            }
+        }
+        Ok(error_value("#N/A"))
+    } else {
+        let mut best_row = None;
+        if let Ok(target) = to_number(&lookup_val) {
+            for r in 0..rows {
+                let key = &values[r * cols];
+                if let Ok(k_num) = to_number(key) {
+                    if k_num <= target {
+                        best_row = Some(r);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else {
+            let target_str = as_display(&lookup_val).to_lowercase();
+            for r in 0..rows {
+                let key_str = as_display(&values[r * cols]).to_lowercase();
+                if key_str.as_str() <= target_str.as_str() {
+                    best_row = Some(r);
+                } else {
+                    break;
+                }
+            }
+        }
+        match best_row {
+            Some(r) => Ok(values[r * cols + col_offset].clone()),
+            None => Ok(error_value("#N/A")),
+        }
+    }
+}
+
+fn call_xlookup(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 {
+        return Err("XLOOKUP() needs lookup_value, lookup_array, and return_array".to_string());
+    }
+    let lookup_val = eval(&arguments[0], sheet, source)?;
+    let (lookup_values, _, _) = resolve_range(&arguments[1], sheet, source)?;
+    let (return_values, _, _) = resolve_range(&arguments[2], sheet, source)?;
+    if lookup_values.len() != return_values.len() {
+        return Ok(error_value("#VALUE!"));
+    }
+
+    let match_mode = if arguments.len() >= 5 {
+        let m_val = eval(&arguments[4], sheet, source)?;
+        to_number(&m_val)? as i64
+    } else {
+        0
+    };
+
+    let mut found_index = None;
+    if match_mode == 0 {
+        for (i, val) in lookup_values.iter().enumerate() {
+            if values_equal(&lookup_val, val) {
+                found_index = Some(i);
+                break;
+            }
+        }
+    } else if match_mode == -1 {
+        for (i, val) in lookup_values.iter().enumerate() {
+            if values_equal(&lookup_val, val) {
+                found_index = Some(i);
+                break;
+            }
+        }
+        if found_index.is_none() {
+            if let Ok(target) = to_number(&lookup_val) {
+                let mut best_diff = f64::INFINITY;
+                for (i, val) in lookup_values.iter().enumerate() {
+                    if let Ok(n) = to_number(val) {
+                        if n < target && (target - n) < best_diff {
+                            best_diff = target - n;
+                            found_index = Some(i);
+                        }
+                    }
+                }
+            }
+        }
+    } else if match_mode == 1 {
+        for (i, val) in lookup_values.iter().enumerate() {
+            if values_equal(&lookup_val, val) {
+                found_index = Some(i);
+                break;
+            }
+        }
+        if found_index.is_none() {
+            if let Ok(target) = to_number(&lookup_val) {
+                let mut best_diff = f64::INFINITY;
+                for (i, val) in lookup_values.iter().enumerate() {
+                    if let Ok(n) = to_number(val) {
+                        if n > target && (n - target) < best_diff {
+                            best_diff = n - target;
+                            found_index = Some(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match found_index {
+        Some(i) => Ok(return_values[i].clone()),
+        None => {
+            if arguments.len() >= 4 {
+                eval(&arguments[3], sheet, source)
+            } else {
+                Ok(error_value("#N/A"))
+            }
+        }
+    }
+}
+
+fn matches_criteria(val: &CellValue, crit: &CellValue) -> bool {
+    let crit_text = match crit {
+        CellValue::Text(t) => t.trim(),
+        CellValue::Number(n) => {
+            return match val {
+                CellValue::Number(vn) => (vn - n).abs() < 1e-12,
+                _ => false,
+            };
+        }
+        CellValue::Bool(b) => {
+            return match val {
+                CellValue::Bool(vb) => vb == b,
+                _ => false,
+            };
+        }
+        _ => return val.is_empty(),
+    };
+
+    if let Some(rest) = crit_text.strip_prefix(">=") {
+        if let Ok(target) = rest.trim().parse::<f64>() {
+            if let CellValue::Number(vn) = val {
+                return *vn >= target;
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = crit_text.strip_prefix("<=") {
+        if let Ok(target) = rest.trim().parse::<f64>() {
+            if let CellValue::Number(vn) = val {
+                return *vn <= target;
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = crit_text.strip_prefix("<>") {
+        let rest = rest.trim();
+        if let Ok(target) = rest.parse::<f64>() {
+            return match val {
+                CellValue::Number(vn) => (vn - target).abs() >= 1e-12,
+                _ => true,
+            };
+        } else {
+            return match val {
+                CellValue::Text(vt) => !vt.eq_ignore_ascii_case(rest),
+                _ => true,
+            };
+        }
+    }
+    if let Some(rest) = crit_text.strip_prefix('>') {
+        if let Ok(target) = rest.trim().parse::<f64>() {
+            if let CellValue::Number(vn) = val {
+                return *vn > target;
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = crit_text.strip_prefix('<') {
+        if let Ok(target) = rest.trim().parse::<f64>() {
+            if let CellValue::Number(vn) = val {
+                return *vn < target;
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = crit_text.strip_prefix('=') {
+        let rest = rest.trim();
+        if let Ok(target) = rest.parse::<f64>() {
+            return match val {
+                CellValue::Number(vn) => (vn - target).abs() < 1e-12,
+                _ => false,
+            };
+        } else {
+            return match val {
+                CellValue::Text(vt) => vt.eq_ignore_ascii_case(rest),
+                _ => false,
+            };
+        }
+    }
+
+    if let Ok(target) = crit_text.parse::<f64>() {
+        match val {
+            CellValue::Number(vn) => (vn - target).abs() < 1e-12,
+            _ => false,
+        }
+    } else {
+        match val {
+            CellValue::Text(vt) => vt.eq_ignore_ascii_case(crit_text),
+            _ => false,
+        }
+    }
+}
+
+fn call_sumif(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 2 {
+        return Err("SUMIF() needs range and criteria".to_string());
+    }
+    let (range_values, _, _) = resolve_range(&arguments[0], sheet, source)?;
+    let crit_val = eval(&arguments[1], sheet, source)?;
+    let (sum_values, _, _) = if arguments.len() >= 3 {
+        resolve_range(&arguments[2], sheet, source)?
+    } else {
+        (range_values.clone(), 1, 1)
+    };
+
+    let mut sum = 0.0;
+    for (i, val) in range_values.iter().enumerate() {
+        if matches_criteria(val, &crit_val) {
+            if let Some(CellValue::Number(n)) = sum_values.get(i) {
+                sum += n;
+            }
+        }
+    }
+    Ok(CellValue::Number(sum))
+}
+
+fn call_countif(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 2 {
+        return Err("COUNTIF() needs range and criteria".to_string());
+    }
+    let (range_values, _, _) = resolve_range(&arguments[0], sheet, source)?;
+    let crit_val = eval(&arguments[1], sheet, source)?;
+
+    let count = range_values
+        .iter()
+        .filter(|val| matches_criteria(val, &crit_val))
+        .count();
+    Ok(CellValue::Number(count as f64))
+}
+
+fn call_sumifs(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 || !(arguments.len() - 1).is_multiple_of(2) {
+        return Err(
+            "SUMIFS() requires a sum range followed by pairs of criteria range and criteria"
+                .to_string(),
+        );
+    }
+    let (sum_values, _, _) = resolve_range(&arguments[0], sheet, source)?;
+    let mut criteria_pairs = Vec::new();
+    let mut idx = 1;
+    while idx < arguments.len() {
+        let (crit_range, _, _) = resolve_range(&arguments[idx], sheet, source)?;
+        let crit_val = eval(&arguments[idx + 1], sheet, source)?;
+        criteria_pairs.push((crit_range, crit_val));
+        idx += 2;
+    }
+
+    let mut sum = 0.0;
+    for (i, sum_val) in sum_values.iter().enumerate() {
+        let mut all_match = true;
+        for (crit_range, crit_val) in &criteria_pairs {
+            if let Some(val) = crit_range.get(i) {
+                if !matches_criteria(val, crit_val) {
+                    all_match = false;
+                    break;
+                }
+            } else {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            if let CellValue::Number(n) = sum_val {
+                sum += n;
+            }
+        }
+    }
+    Ok(CellValue::Number(sum))
+}
+
+fn call_countifs(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 2 || !arguments.len().is_multiple_of(2) {
+        return Err("COUNTIFS() requires pairs of criteria range and criteria".to_string());
+    }
+    let mut criteria_pairs = Vec::new();
+    let mut idx = 0;
+    while idx < arguments.len() {
+        let (crit_range, _, _) = resolve_range(&arguments[idx], sheet, source)?;
+        let crit_val = eval(&arguments[idx + 1], sheet, source)?;
+        criteria_pairs.push((crit_range, crit_val));
+        idx += 2;
+    }
+
+    let first_len = criteria_pairs[0].0.len();
+    let mut count = 0;
+    for i in 0..first_len {
+        let mut all_match = true;
+        for (crit_range, crit_val) in &criteria_pairs {
+            if let Some(val) = crit_range.get(i) {
+                if !matches_criteria(val, crit_val) {
+                    all_match = false;
+                    break;
+                }
+            } else {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            count += 1;
+        }
+    }
+    Ok(CellValue::Number(count as f64))
+}
+
+/// Automatically prefix future functions with `_xlfn.` for OOXML compatibility.
+pub fn prefix_future_functions(formula: &str) -> String {
+    const FUTURE_FUNCTIONS: &[&str] = &[
+        "XLOOKUP",
+        "XMATCH",
+        "SEQUENCE",
+        "UNIQUE",
+        "FILTER",
+        "SORT",
+        "SORTBY",
+        "RANDARRAY",
+        "SINGLE",
+        "CONCAT",
+        "TEXTJOIN",
+        "IFS",
+        "SWITCH",
+        "MINIFS",
+        "MAXIFS",
+        "LET",
+        "LAMBDA",
+        "MAP",
+        "REDUCE",
+        "SCAN",
+        "MAKEARRAY",
+        "BYROW",
+        "BYCOL",
+        "ISOMITTED",
+        "CHOOSEROWS",
+        "CHOOSECOLS",
+        "DROP",
+        "TAKE",
+        "EXPAND",
+        "TOCOL",
+        "TOROW",
+        "WRAPROWS",
+        "WRAPCOLS",
+        "TEXTSPLIT",
+        "TEXTBEFORE",
+        "TEXTAFTER",
+        "VSTACK",
+        "HSTACK",
+    ];
+
+    let mut result = String::with_capacity(formula.len() + 16);
+    let mut chars = formula.chars().peekable();
+    let mut in_string = false;
+
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            in_string = !in_string;
+            result.push(ch);
+            continue;
+        }
+        if !in_string && (ch.is_alphabetic() || ch == '_') {
+            let mut word = String::new();
+            word.push(ch);
+            while let Some(&next_ch) = chars.peek() {
+                if next_ch.is_alphanumeric() || next_ch == '.' || next_ch == '_' {
+                    if let Some(nc) = chars.next() {
+                        word.push(nc);
+                    }
+                } else {
+                    break;
+                }
+            }
+            if chars.peek() == Some(&'(') {
+                let upper = word.to_uppercase();
+                if !upper.starts_with("_XLFN.") && FUTURE_FUNCTIONS.contains(&upper.as_str()) {
+                    result.push_str("_xlfn.");
+                }
+            }
+            result.push_str(&word);
+        } else {
+            result.push(ch);
+        }
+    }
+    result
 }
 
 fn call_if(
@@ -1193,7 +1896,7 @@ fn call_and_or(
             Node::Reference(reference_sheet, body) => {
                 match resolve(reference_sheet.as_deref().unwrap_or(sheet), body, source)? {
                     Resolved::Single(value) => vec![value],
-                    Resolved::Range(values) => values,
+                    Resolved::Range { values, .. } => values,
                 }
             }
             other => vec![eval(other, sheet, source)?],
@@ -1308,6 +2011,18 @@ mod tests {
         fn cell(&self, _sheet: &str, coordinate: &str) -> CellValue {
             self.0.get(coordinate).cloned().unwrap_or(CellValue::None)
         }
+
+        fn max_row(&self, _sheet: &str) -> Option<u32> {
+            let mut max = 1u32;
+            for coord in self.0.keys() {
+                if let Ok((_col, row)) = crate::cell::utils::coordinate_from_string(coord) {
+                    if row > max {
+                        max = row;
+                    }
+                }
+            }
+            Some(max)
+        }
     }
 
     fn value(formula: &str) -> CellValue {
@@ -1351,7 +2066,7 @@ mod tests {
                 "{name} is listed but the dispatcher refuses it"
             );
         }
-        assert_eq!(SUPPORTED_FUNCTIONS.len(), 31, "the list grew or shrank");
+        assert_eq!(SUPPORTED_FUNCTIONS.len(), 44, "the list grew or shrank");
     }
 
     #[test]
@@ -1512,11 +2227,60 @@ mod tests {
         // The whole reason this module can be trusted: a formula it does not understand gets
         // no value, not a plausible one.
         let source = Map::new();
-        let result = evaluate("=VLOOKUP(A1,B1:C3,2,FALSE)", "Sheet1", &source);
+        let result = evaluate("=WEBSERVICE(A1)", "Sheet1", &source);
         assert_eq!(
             result,
-            Err("unsupported function VLOOKUP()".to_string()),
-            "VLOOKUP must not produce a value"
+            Err("unsupported function WEBSERVICE()".to_string()),
+            "WEBSERVICE must not produce a value"
+        );
+    }
+
+    #[test]
+    fn vlookup_and_xlookup_and_index_match() {
+        let mut source = Map::new();
+        // A1=10, B1=100; A2=20, B2=200; A3=30, B3=300
+        source.set("A1", CellValue::Number(10.0));
+        source.set("B1", CellValue::Number(100.0));
+        source.set("A2", CellValue::Number(20.0));
+        source.set("B2", CellValue::Number(200.0));
+        source.set("A3", CellValue::Number(30.0));
+        source.set("B3", CellValue::Number(300.0));
+
+        assert_eq!(
+            evaluate("=VLOOKUP(20, A1:B3, 2, FALSE)", "Sheet1", &source).unwrap(),
+            CellValue::Number(200.0)
+        );
+        assert_eq!(
+            evaluate("=XLOOKUP(30, A1:A3, B1:B3)", "Sheet1", &source).unwrap(),
+            CellValue::Number(300.0)
+        );
+        assert_eq!(
+            evaluate("=MATCH(20, A1:A3, 0)", "Sheet1", &source).unwrap(),
+            CellValue::Number(2.0)
+        );
+        assert_eq!(
+            evaluate("=INDEX(B1:B3, 2)", "Sheet1", &source).unwrap(),
+            CellValue::Number(200.0)
+        );
+        assert_eq!(
+            evaluate("=SUMIF(A1:A3, \">15\", B1:B3)", "Sheet1", &source).unwrap(),
+            CellValue::Number(500.0)
+        );
+        assert_eq!(
+            evaluate("=COUNTIF(A1:A3, \">15\")", "Sheet1", &source).unwrap(),
+            CellValue::Number(2.0)
+        );
+        assert_eq!(
+            evaluate("=CHOOSE(2, \"a\", \"b\", \"c\")", "Sheet1", &source).unwrap(),
+            CellValue::Text("b".to_string())
+        );
+        assert_eq!(
+            evaluate("=ISNUMBER(A1)", "Sheet1", &source).unwrap(),
+            CellValue::Bool(true)
+        );
+        assert_eq!(
+            evaluate("=ISTEXT(A1)", "Sheet1", &source).unwrap(),
+            CellValue::Bool(false)
         );
     }
 
@@ -1576,6 +2340,7 @@ mod tests {
     #[test]
     fn scientific_notation_is_read() {
         assert_eq!(number("=1.5E2"), 150.0);
+        assert!(reason("=1+").is_some());
     }
 
     #[test]
@@ -1589,14 +2354,67 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_column_reference_is_reported_rather_than_partly_read() {
-        // Reading `A:A` as one row would produce a number for a formula about a million rows.
-        let source = Map::new();
-        assert!(
-            evaluate("=SUM(A:A)", "Sheet1", &source).is_err(),
-            "a whole-column reference is reported, not read as one row"
-        );
-        assert!(reason("=SUM(A:A)").is_some());
+    fn whole_column_reference_clips_to_used_range() {
+        let mut source = Map::new();
+        source.set("A1", CellValue::Number(10.0));
+        source.set("A2", CellValue::Number(25.0));
+        source.set("A3", CellValue::Number(15.0));
+        let val = evaluate("=SUM(A:A)", "Sheet1", &source).unwrap();
+        assert_eq!(val, CellValue::Number(50.0));
+    }
+
+    #[test]
+    fn sumifs_and_countifs_evaluate_multi_criteria() {
+        let mut source = Map::new();
+        source.set("A1", CellValue::Text("Apple".into()));
+        source.set("B1", CellValue::Number(10.0));
+        source.set("C1", CellValue::Text("North".into()));
+
+        source.set("A2", CellValue::Text("Banana".into()));
+        source.set("B2", CellValue::Number(20.0));
+        source.set("C2", CellValue::Text("South".into()));
+
+        source.set("A3", CellValue::Text("Apple".into()));
+        source.set("B3", CellValue::Number(30.0));
+        source.set("C3", CellValue::Text("North".into()));
+
+        let sum_res = evaluate(
+            "=SUMIFS(B1:B3, A1:A3, \"Apple\", C1:C3, \"North\")",
+            "Sheet1",
+            &source,
+        )
+        .unwrap();
+        assert_eq!(sum_res, CellValue::Number(40.0));
+
+        let count_res = evaluate(
+            "=COUNTIFS(A1:A3, \"Apple\", C1:C3, \"North\")",
+            "Sheet1",
+            &source,
+        )
+        .unwrap();
+        assert_eq!(count_res, CellValue::Number(2.0));
+    }
+
+    #[test]
+    fn quoted_and_unicode_sheet_names_resolve() {
+        struct UnicodeSource;
+        impl ValueSource for UnicodeSource {
+            fn cell(&self, sheet: &str, coordinate: &str) -> CellValue {
+                if sheet == "Master Cash Book (रोकड़ बही)" && coordinate == "K473" {
+                    CellValue::Number(21600.0)
+                } else {
+                    CellValue::None
+                }
+            }
+        }
+        let source = UnicodeSource;
+        let res = evaluate(
+            "='Master Cash Book (रोकड़ बही)'!K473 + 100",
+            "Sheet1",
+            &source,
+        )
+        .unwrap();
+        assert_eq!(res, CellValue::Number(21700.0));
     }
 
     #[test]

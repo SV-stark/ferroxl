@@ -197,6 +197,8 @@ fn build_catalogue() -> Vec<ToolSpec> {
                     ("style", string("Built-in style name, e.g. \"TableStyleMedium9\".")),
                     ("header_row", boolean("Whether the first row holds the column names.")),
                     ("totals_row", boolean("Whether to show a totals row.")),
+                    ("show_totals", boolean("Whether to show a totals row (alias for totals_row).")),
+                    ("total_functions", map_object("Map of column name to totals function ('sum', 'average', 'count', 'min', 'max').")),
                 ],
                 &["path", "range", "name"],
             ),
@@ -292,6 +294,100 @@ fn build_catalogue() -> Vec<ToolSpec> {
                     ("range", string("A1 range. Defaults to the used range.")),
                 ],
                 &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "read_range_markdown",
+            description: "Read a rectangular range of cells formatted as a clean, compact                           GitHub-flavored Markdown table. Greatly reduces token usage compared                           to reading individual cell objects.",
+            input_schema: object(
+                &[
+                    ("path", string("Path to the workbook.")),
+                    ("sheet", string("Sheet name. Defaults to the first sheet.")),
+                    ("range", string("A1 range, e.g. \"A1:E20\". Defaults to used range.")),
+                    ("headers", boolean("Treat the first row of the range as table headers. Defaults to true.")),
+                ],
+                &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "get_column_by_header",
+            description: "Locate a column by its header label and return all values in that                           column. If no exact match is found, returns helpful candidate suggestions                           instead of guessing.",
+            input_schema: object(
+                &[
+                    ("path", string("Path to the workbook.")),
+                    ("sheet", string("Sheet name. Defaults to the first sheet.")),
+                    ("name", string("The column header label to look for, e.g. \"Revenue\" or \"Total\".")),
+                    ("header_row", integer("1-based row index containing the column headers. Defaults to 1.")),
+                ],
+                &["path", "name"],
+            ),
+        },
+        ToolSpec {
+            name: "diff_workbooks",
+            description: "Perform a structural diff between two workbooks, identifying added,                           removed, or modified sheets, cells, formulas, and values.",
+            input_schema: object(
+                &[
+                    ("path", string("Path to the first (baseline) workbook.")),
+                    ("other_path", string("Path to the second (comparison) workbook.")),
+                ],
+                &["path", "other_path"],
+            ),
+        },
+        ToolSpec {
+            name: "evaluate_formula",
+            description: "Evaluate a spreadsheet formula against an existing workbook without                           changing any cells or persisting modifications to disk.",
+            input_schema: object(
+                &[
+                    ("path", string("Path to the workbook.")),
+                    ("sheet", string("Sheet name. Defaults to the first sheet.")),
+                    ("formula", string("Formula to evaluate, with or without leading = (e.g. \"=SUM(A1:A10)\").")),
+                ],
+                &["path", "formula"],
+            ),
+        },
+        ToolSpec {
+            name: "audit_health",
+            description: "Audit workbook integrity: identifies formula errors (#REF!, #NAME?, #DIV/0!),                           circular calculation references, and phantom styled empty ranges.",
+            input_schema: object(
+                &[
+                    ("path", string("Path to the workbook.")),
+                    ("sheet", string("Sheet name to inspect. Defaults to inspecting all sheets.")),
+                ],
+                &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "recalculate_workbook",
+            description: "Evaluate formulas in dependency order and cache computed values in \
+                          <v> tags, returning a detailed audit report of computed and unresolved formulas.",
+            input_schema: object(
+                &[
+                    ("path", string("Path to the workbook.")),
+                    ("dry_run", boolean("If true, recalculates in-memory and returns the report without writing changes to disk. Defaults to false.")),
+                ],
+                &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "reconcile_ranges",
+            description: "Cross-reconcile two workbooks or sheets on composite key columns \
+                          (e.g. matching GSTR-2B against Purchase Register on [Invoice_No, GSTIN]) \
+                          reporting zero-variance matches, value discrepancies, and missing entries.",
+            input_schema: object(
+                &[
+                    ("path_a", string("Path to primary baseline workbook (e.g. GSTR-2B or Bank Statement).")),
+                    ("path_b", string("Path to comparison workbook (e.g. Purchase Register or Cash Book).")),
+                    ("sheet_a", string("Sheet name in workbook A. Defaults to the first sheet.")),
+                    ("sheet_b", string("Sheet name in workbook B. Defaults to the first sheet.")),
+                    ("range_a", string("Cell range in sheet A. Defaults to the used range.")),
+                    ("range_b", string("Cell range in sheet B. Defaults to the used range.")),
+                    ("key_columns_a", string("Comma-separated key column names or letters in sheet A (e.g. 'Invoice_No,GSTIN' or 'Invoice').")),
+                    ("key_columns_b", string("Comma-separated key column names or letters in sheet B matching key_columns_a.")),
+                    ("value_column_a", string("Optional numeric value column in sheet A to compare (e.g. 'Taxable_Amount' or 'Amount').")),
+                    ("value_column_b", string("Optional numeric value column in sheet B to compare.")),
+                    ("tolerance", number("Maximum allowable variance for matching values. Defaults to 0.01.")),
+                ],
+                &["path_a", "path_b", "key_columns_a", "key_columns_b"],
             ),
         },
         // -- Structure ------------------------------------------------------------------
@@ -433,9 +529,27 @@ fn build_catalogue() -> Vec<ToolSpec> {
                     ("path", string("Path to the workbook.")),
                     ("sheet", string("Sheet name. Defaults to the first sheet.")),
                     ("start", string("Coordinate of the top-left cell, for example \"A1\".")),
+                    ("start_cell", string("Alias for start.")),
                     ("rows", array("Rows of values, outermost is the row.", object(&[], &[]))),
+                    ("values", array("Alias for rows.", object(&[], &[]))),
                 ],
                 &["path", "start", "rows"],
+            ),
+        },
+        ToolSpec {
+            name: "write_range",
+            description: "Write a 2D matrix of values starting at a top-left cell coordinate, \
+                          optimized for high-density tabular writes like cash books and journals.",
+            input_schema: object(
+                &[
+                    ("path", string("Path to the workbook.")),
+                    ("sheet", string("Sheet name. Defaults to the first sheet.")),
+                    ("start_cell", string("Coordinate of top-left cell, e.g. \"A1\". Also accepts \"start\".")),
+                    ("start", string("Alias for start_cell.")),
+                    ("values", array("2D array of rows, each containing cell values. Also accepts \"rows\".", object(&[], &[]))),
+                    ("rows", array("Alias for values.", object(&[], &[]))),
+                ],
+                &["path", "start_cell", "values"],
             ),
         },
         ToolSpec {
@@ -476,6 +590,21 @@ fn build_catalogue() -> Vec<ToolSpec> {
                     ("width", number("Width in character units.")),
                 ],
                 &["path", "columns", "width"],
+            ),
+        },
+        ToolSpec {
+            name: "autofit_columns",
+            description: "Automatically calculate and adjust column widths based on maximum \
+                          cell text length across all rows in the sheet.",
+            input_schema: object(
+                &[
+                    ("path", string("Path to the workbook.")),
+                    ("sheet", string("Sheet name. Defaults to the first sheet.")),
+                    ("min_width", number("Minimum column width in characters. Defaults to 10.0.")),
+                    ("padding", number("Padding in characters added to the max content length. Defaults to 2.0.")),
+                    ("max_width", number("Maximum allowable column width in characters. Defaults to 60.0.")),
+                ],
+                &["path"],
             ),
         },
         ToolSpec {
@@ -733,6 +862,13 @@ fn enum_of(options: &[&str], description: &str) -> Value {
     })
 }
 
+fn map_object(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "description": description,
+    })
+}
+
 fn value(description: &str) -> Value {
     json!({
         "description": description,
@@ -835,6 +971,11 @@ impl Args {
             Some(other) => Err(format!("{name} must be an object, got {other}")),
             None => Err(format!("{name} is required")),
         }
+    }
+
+    /// An optional object argument.
+    pub fn opt_object(&self, name: &str) -> Option<&serde_json::Map<String, Value>> {
+        self.value.get(name).and_then(Value::as_object)
     }
 
     /// An argument of any type, including a `null` that the schema allows.

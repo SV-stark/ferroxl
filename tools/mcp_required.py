@@ -49,6 +49,19 @@ VALUES = {
     "add_sheet": {"title": "Extra"},
     "create_workbook": {"sheets": ["Data"], "overwrite": True},
     "add_image": {"image_path": "pixel.png", "anchor": "D2"},
+    "diff_workbooks": {"other_path": "diff_workbooks.other.xlsx"},
+    "get_column_by_header": {"name": "Item"},
+    "evaluate_formula": {"formula": "=SUM(1, 2)"},
+    "reconcile_ranges": {
+        "path_a": "reconcile_ranges.probe.xlsx",
+        "path_b": "reconcile_ranges.other.xlsx",
+        "key_columns_a": "A",
+        "key_columns_b": "A",
+    },
+    "write_range": {
+        "start_cell": "A1",
+        "values": [["X", 1]],
+    },
 }
 
 SHARED = {
@@ -158,9 +171,19 @@ def main() -> int:
             # `create_workbook` is the exception: it refuses to clobber an existing file, so
             # it gets a throwaway seed and its own fresh target.
             seed(server, f"{name}.seed.xlsx" if name == "create_workbook" else workbook)
+            if name == "diff_workbooks":
+                seed(server, f"{name}.other.xlsx")
+            if name == "reconcile_ranges":
+                seed(server, f"{name}.a.xlsx")
+                seed(server, f"{name}.b.xlsx")
             arguments = {"path": workbook}
+            if name == "reconcile_ranges":
+                arguments = {
+                    "path_a": f"{name}.a.xlsx",
+                    "path_b": f"{name}.b.xlsx",
+                }
             for argument in declared:
-                if argument == "path":
+                if argument in ("path", "path_a", "path_b"):
                     continue
                 arguments[argument] = probe_value(name, argument)
 

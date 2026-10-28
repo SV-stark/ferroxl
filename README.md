@@ -61,7 +61,7 @@ crates/
 
 ```toml
 [dependencies]
-ferroxl = "0.1.10"
+ferroxl = "0.2.0"
 ```
 
 Both crates are on crates.io — the [library](https://crates.io/crates/ferroxl) and the
@@ -165,7 +165,7 @@ Or in a client that reads `mcpServers` from a config file:
 }
 ```
 
-The agent then gets 41 tools — `list_sheets`, `read_cells`, `write_cells`, `summarize_range`,
+The agent then gets 50 tools — `list_sheets`, `read_cells`, `read_range_markdown`, `write_cells`, `summarize_range`,
 `trace_precedents`, `add_chart`, `style_cells`, and so on. Two behaviours are worth knowing:
 
 - A tool that ran and failed returns `isError: true` with the message in `content`, so the
@@ -244,16 +244,16 @@ assert_eq!(report.computed_count(), 1);
 assert_eq!(workbook.active_sheet().unwrap().cached_value("A3"), Some(&CellValue::Number(5.0)));
 ```
 
-It covers the operators, the aggregates, `IF`/`IFERROR`, `AND`/`OR`/`NOT` and the common
-text functions — 31 in all, and `formula::supports("XLOOKUP")` answers whether a name is
-handled without calling it and getting a wrong answer. A formula it cannot evaluate gets
-**no** cached value and appears in `Recalculation::unresolved` with the reason.
-`calcPr/@fullCalcOnLoad` is set, so Excel recomputes on open and a value the engine got
-wrong cannot survive a human opening the file.
+It covers the operators, aggregates, `IF`/`IFERROR`, `AND`/`OR`/`NOT`, text functions,
+lookups (`INDEX`, `MATCH`, `VLOOKUP`, `XLOOKUP`), conditional aggregates (`SUMIF`, `COUNTIF`),
+`CHOOSE`, and type inspection (`ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`) — 44 functions in all,
+and `formula::supports("WEBSERVICE")` answers whether a name is handled without calling it and
+getting a wrong answer. A formula it cannot evaluate gets **no** cached value and appears in
+`Recalculation::unresolved` with the reason. `calcPr/@fullCalcOnLoad` is set, so Excel
+recomputes on open and a value the engine got wrong cannot survive a human opening the file.
 
-Formulas are evaluated in one pass over reading order, so a formula reading another
-formula's cell sees it as blank. `Worksheet::trace_precedents` gives the order to do it
-properly.
+Formulas are recalculated iteratively in dependency order, so chained formulas (e.g. A3 -> A4)
+evaluate and propagate their computed values cleanly.
 
 ## Writing a workbook
 
@@ -429,14 +429,15 @@ The client configuration looks like this:
 
 ### The tools
 
-Forty-one tools, grouped by what they are for. Every argument is documented in the schema
+Fifty tools, grouped by what they are for. Every argument is documented in the schema
 the server advertises at `tools/list`, and the grouping below is the one the server itself
 uses.
 
-**Inspection** — `list_sheets`, `describe_sheet`, `read_cells`, `read_formulas`,
-`trace_precedents`, `trace_dependents`, `check_circular_references`, `add_data_bar`,
-`add_icon_set`, `add_table`, `describe_table`, `set_gradient_fill`, `search_values`,
-`summarize_range`, `list_comments`, `list_named_ranges`, `export_csv`.
+**Inspection** — `list_sheets`, `describe_sheet`, `read_cells`, `read_range_markdown`,
+`read_formulas`, `get_column_by_header`, `trace_precedents`, `trace_dependents`,
+`check_circular_references`, `audit_health`, `diff_workbooks`, `evaluate_formula`, `recalculate_workbook`, `reconcile_ranges`,
+`add_data_bar`, `add_icon_set`, `add_table`, `describe_table`, `set_gradient_fill`,
+`search_values`, `summarize_range`, `list_comments`, `list_named_ranges`, `export_csv`.
 
 The three `trace_*` tools are the ones openpyxl cannot answer at all: what feeds a cell,
 what would go stale if a cell changed, and every cycle in a sheet as a closed path. Excel
@@ -448,9 +449,9 @@ but will consume the context window needed to make one.
 **Structure** — `create_workbook`, `add_sheet`, `remove_sheet`, `rename_sheet`,
 `merge_cells`, `unmerge_cells`, `freeze_panes`, `set_auto_filter`, `add_named_range`.
 
-**Values** — `set_cell`, `write_cells`, `append_row`, `clear_cells`.
+**Values** — `set_cell`, `write_cells`, `write_range`, `append_row`, `clear_cells`.
 
-**Layout** — `set_column_width`, `set_row_height`, `set_header_footer`, `add_hyperlink`.
+**Layout** — `set_column_width`, `autofit_columns`, `set_row_height`, `set_header_footer`, `add_hyperlink`.
 
 **Formatting** — `style_cells`, `set_number_format`, `add_data_validation`,
 `add_conditional_format`.
@@ -523,7 +524,7 @@ Two harnesses cover the MCP server, because its output is what an agent's work a
 becomes and openpyxl is how anyone else will read it:
 
 ```console
-$ python tools/mcp_parity.py    # drive all 41 tools, then read each file back with openpyxl
+$ python tools/mcp_parity.py    # drive all 50 tools, then read each file back with openpyxl
 $ python tools/mcp_required.py  # call each tool with only its schema's required arguments
 $ python tools/mcp_limits.py    # second calls, empty ranges, bad input, does the file still open?
 ```

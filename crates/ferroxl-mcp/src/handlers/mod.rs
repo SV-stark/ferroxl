@@ -44,6 +44,13 @@ pub fn call(
         "list_comments" => inspect::list_comments(workspace, &args),
         "list_named_ranges" => inspect::list_named_ranges(workspace, &args),
         "export_csv" => inspect::export_csv(workspace, &args),
+        "read_range_markdown" => inspect::read_range_markdown(workspace, &args),
+        "get_column_by_header" => inspect::get_column_by_header(workspace, &args),
+        "diff_workbooks" => inspect::diff_workbooks(workspace, &args),
+        "evaluate_formula" => inspect::evaluate_formula(workspace, &args),
+        "audit_health" => inspect::audit_health(workspace, &args),
+        "recalculate_workbook" => inspect::recalculate_workbook(workspace, &args),
+        "reconcile_ranges" => inspect::reconcile_ranges(workspace, &args),
         "create_workbook" => edit::create_workbook(workspace, &args),
         "add_data_bar" => edit::add_data_bar(workspace, &args),
         "add_icon_set" => edit::add_icon_set(workspace, &args),
@@ -59,9 +66,11 @@ pub fn call(
         "add_named_range" => edit::add_named_range(workspace, &args),
         "set_cell" => edit::set_cell(workspace, &args),
         "write_cells" => edit::write_cells(workspace, &args),
+        "write_range" => edit::write_range(workspace, &args),
         "append_row" => edit::append_row(workspace, &args),
         "clear_cells" => edit::clear_cells(workspace, &args),
         "set_column_width" => format::set_column_width(workspace, &args),
+        "autofit_columns" => format::autofit_columns(workspace, &args),
         "set_row_height" => format::set_row_height(workspace, &args),
         "set_header_footer" => format::set_header_footer(workspace, &args),
         "add_hyperlink" => format::add_hyperlink(workspace, &args),
@@ -266,5 +275,16 @@ mod tests {
     fn a_tool_failure_keeps_the_message_it_was_given() {
         let error = ToolFailure::Failed("no such spell".to_string());
         assert_eq!(error.message(), "no such spell");
+    }
+
+    #[test]
+    fn every_advertised_tool_has_a_handler_arm() {
+        let workspace = crate::testing::empty_workspace("dispatch_all");
+        for tool in crate::tools::catalogue() {
+            let result = call(&workspace, tool.name, &json!({}));
+            if let Err(ToolFailure::Broken(msg)) = result {
+                panic!("Broken tool dispatch: {msg}");
+            }
+        }
     }
 }

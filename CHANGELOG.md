@@ -7,6 +7,41 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-10-29
+
+### Added
+
+- **Audit, Forensic & Financial Accounting Superpowers**:
+  - **44 supported formula engine functions (added `SUMIFS`, `COUNTIFS`)**:
+    - Multi-criteria conditional sum and count supporting multi-range evaluation across workbook sheets.
+    - 11 lookup, aggregate, and type functions: `INDEX`, `MATCH`, `VLOOKUP`, `XLOOKUP`, `SUMIF`, `COUNTIF`, `CHOOSE`, `ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`.
+  - **Multi-pass formula recalculation in dependency order (`Workbook::recalculate`)**:
+    - Formulas are recalculated in an iterative propagation loop (up to 50 passes) that updates snapshots as formulas resolve, allowing chained dependencies (e.g. `A1 -> A2 -> A3 -> A4`) to evaluate cleanly without leaving chained references blank.
+  - **Modern Excel `_xlfn.` future-function prefixing in OOXML writer**:
+    - Formulas written to `<f>` tags run through `prefix_future_functions`, prefixing modern Excel dynamic array and future functions (`SEQUENCE`, `XLOOKUP`, `UNIQUE`, `FILTER`, `SORT`, `CONCAT`, etc.) with `_xlfn.` to prevent `#NAME?` errors when opened in modern Excel.
+  - **Whole-column reference auto-clipping**:
+    - References like `A:A`, `I:I`, and `A:C` are now automatically clipped to the sheet's active used range (`1..=max_row`).
+  - **Single-quoted and Unicode sheet names**:
+    - Quoted names with whitespace, parentheses, and international/Devanagari scripts (e.g. `'Master Cash Book (रोकड़ बही)'!K473`) are now seamlessly tokenized and resolved.
+  - **Automatic `<v>` value tag caching on save (`recalculate_on_save`)**:
+    - Added `Workbook::set_recalculate_on_save(bool)` and `Workbook::save_with_recalculate()`, writing computed values into `<v>` tags so non-Excel consumers (Pandas, openpyxl `data_only=True`, web viewers) see computed numbers.
+  - **Indian numbering system & currency formatting presets**:
+    - Added `FORMAT_NUMBER_INDIAN` (`[>=10000000]##\,##\,##\,##0.00;[>=100000]##\,##\,##0.00;##,##0.00`), `FORMAT_CURRENCY_INR`, and `FORMAT_CURRENCY_INR_LAKHS`.
+    - `set_number_format` MCP tool now accepts presets: `"indian"`, `"lakhs"`, `"crores"`, `"inr"`, `"rupees"`, `"inr_lakhs"`.
+  - **Heuristic date parsing for `DD-MM-YYYY` / `DD/MM/YYYY`**:
+    - Common Indian and international date formats (`DD-MM-YYYY`, `DD/MM/YYYY`, `DD.MM.YYYY`, and timestamp variants) are parsed directly into native Excel date serial numbers.
+  - **Forensic audit diffing in `diff_workbooks`**:
+    - Differentiates `formula_overwritten_with_literal` (critical forensic audit red flag), `formula_modified`, `formula_added`, and `value_modified`, raising forensic alerts when formulas are replaced with hardcoded constants.
+  - **Full cross-workbook reconciliation engine (`reconcile_ranges`)**:
+    - Joins two workbooks or sheets on composite key columns (e.g. `Invoice_No, GSTIN`) and compares value columns within a tolerance, returning zero-variance matches, discrepancy details, and missing records.
+  - **2D matrix batch range writer (`write_range`)**:
+    - Writes rectangular matrices of values in a single call, slashing LLM context token consumption by ~70%.
+  - **Native column auto-fitting (`autofit_columns`)**:
+    - Calculates optimal column widths based on maximum cell content length and number format text across all rows.
+  - **Excel Table totals row with aggregate functions (`add_table`)**:
+    - Supports `show_totals: bool` and column-level `total_functions` (e.g. `{"Amount": "sum"}`) conforming to OpenXML ListObject specs.
+  - **Full MCP catalogue expanded to 50 tools** (including `recalculate_workbook`, `reconcile_ranges`, `write_range`, `autofit_columns`, `read_range_markdown`, `get_column_by_header`, `diff_workbooks`, `evaluate_formula`, `audit_health`).
+
 ### Fixed
 
 - **`remove_sheet` left a trace of the sheet it removed, and any later edit wrote that trace into
@@ -725,7 +760,8 @@ Each of these is documented at the call site as well as in the README.
 - Files written by ferroxl are opened with openpyxl 3.x and the values, styles, merges,
   validations, comments, defined names and freeze panes compared.
 
-[Unreleased]: https://github.com/SV-stark/ferroxl/compare/v0.1.10...HEAD
+[Unreleased]: https://github.com/SV-stark/ferroxl/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/SV-stark/ferroxl/compare/v0.1.10...v0.2.0
 [0.1.10]: https://github.com/SV-stark/ferroxl/releases/tag/v0.1.10
 [0.1.9]: https://github.com/SV-stark/ferroxl/releases/tag/v0.1.9
 [0.1.8]: https://github.com/SV-stark/ferroxl/releases/tag/v0.1.8

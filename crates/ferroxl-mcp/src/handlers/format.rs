@@ -44,6 +44,64 @@ pub fn set_column_width(workspace: &Workspace, args: &Args) -> Handled {
     ))
 }
 
+/// Automatically calculate and adjust column widths based on maximum cell text length across all rows.
+pub fn autofit_columns(workspace: &Workspace, args: &Args) -> Handled {
+    let path = args.require_str("path")?;
+    let min_width = args.opt_number("min_width").unwrap_or(10.0).max(1.0);
+    let padding = args.opt_number("padding").unwrap_or(2.0).max(0.0);
+    let max_width = args.opt_number("max_width").unwrap_or(60.0).max(min_width);
+
+    let (mut workbook, index) = open_for_edit(workspace, args)?;
+    let sheet = &workbook.worksheets[index];
+
+    let mut col_max_len: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+
+    for cell in sheet.cells() {
+        let coord = cell.coordinate();
+        if let Ok((col_letter, _row)) = ferroxl::coordinate_from_string(&coord) {
+            let val = sheet.cell_value(&coord).unwrap_or(ferroxl::CellValue::None);
+            let display_len = crate::values::to_display(&val).chars().count();
+            let entry = col_max_len.entry(col_letter).or_insert(0);
+            if display_len > *entry {
+                *entry = display_len;
+            }
+        }
+    }
+
+    let mut adjusted = Vec::new();
+    for (col_letter, max_len) in &col_max_len {
+        let computed = (*max_len as f64 + padding).clamp(min_width, max_width);
+        let mut dimension = workbook.worksheets[index]
+            .column_dimensions
+            .get(col_letter)
+            .cloned()
+            .unwrap_or_else(|| ColumnDimension::new(col_letter));
+        dimension.width = computed;
+        workbook.worksheets[index]
+            .column_dimensions
+            .insert(col_letter.clone(), dimension);
+        adjusted.push(json!({
+            "column": col_letter,
+            "max_content_length": max_len,
+            "width": computed,
+        }));
+    }
+
+    let name = workbook.worksheets[index].title().to_string();
+    workspace.save(workbook, &path)?;
+    let summary = format!("autofitted {} column(s) on {name}", adjusted.len());
+    Ok((
+        summary,
+        json!({
+            "path": path,
+            "sheet": name,
+            "columns_adjusted": adjusted.len(),
+            "details": adjusted,
+        }),
+    ))
+}
+
 /// Set the height of one row or a span of rows.
 pub fn set_row_height(workspace: &Workspace, args: &Args) -> Handled {
     let path = args.require_str("path")?;
@@ -204,13 +262,19 @@ pub fn set_number_format(workspace: &Workspace, args: &Args) -> Handled {
     let path = args.require_str("path")?;
     let range = args.require_str("range")?;
     let format = args.require_str("format")?;
+    let resolved_format = match format.to_ascii_lowercase().as_str() {
+        "indian" | "lakhs" | "crores" => ferroxl::styles::NumberFormat::FORMAT_NUMBER_INDIAN,
+        "inr" | "rupees" => ferroxl::styles::NumberFormat::FORMAT_CURRENCY_INR,
+        "inr_lakhs" | "rupees_lakhs" => ferroxl::styles::NumberFormat::FORMAT_CURRENCY_INR_LAKHS,
+        _ => &format,
+    };
     let (mut workbook, index) = open_for_edit(workspace, args)?;
     let coordinates: Vec<String> = workbook.worksheets[index]
         .range_coordinates(&range)
         .map_err(err)?;
     for coordinate in &coordinates {
         workbook.worksheets[index]
-            .set_number_format(coordinate, &format)
+            .set_number_format(coordinate, resolved_format)
             .map_err(err)?;
     }
     let name = workbook.worksheets[index].title().to_string();
@@ -223,6 +287,7 @@ pub fn set_number_format(workspace: &Workspace, args: &Args) -> Handled {
             "sheet": name,
             "range": range,
             "format": format,
+            "resolved_format": resolved_format,
             "cells_styled": coordinates.len(),
         }),
     ))
@@ -799,5 +864,63 @@ mod tests {
         let args = Args::new(&json!({ "path": "report.xlsx", "sheet": "Numbers" }));
         let error = set_header_footer(&workspace, &args).unwrap_err();
         assert!(error.contains("at least one"), "{error}");
+    }
+
+    #[test]
+    fn autofit_columns_adjusts_widths_to_content() {
+        let workspace = testing::empty_workspace("autofit");
+        let mut wb = ferroxl::Workbook::new();
+        let sheet = wb.active_sheet_mut().unwrap();
+        sheet.set("A1", ferroxl::CellValue::text("Short")).unwrap();
+        sheet
+            .set(
+                "B1",
+                ferroxl::CellValue::text("A Very Long Header Column Name"),
+            )
+            .unwrap();
+        workspace.save(wb, "test_autofit.xlsx").unwrap();
+
+        let args = Args::new(&json!({
+            "path": "test_autofit.xlsx",
+            "min_width": 8.0,
+            "padding": 2.0
+        }));
+        let (summary, payload) = autofit_columns(&workspace, &args).unwrap();
+        assert!(summary.contains("autofitted 2 column(s)"), "{summary}");
+        assert_eq!(payload["columns_adjusted"], json!(2));
+
+        let reloaded = workspace
+            .load("test_autofit.xlsx", ferroxl::LoadOptions::default())
+            .unwrap();
+        let sheet = reloaded.active_sheet().unwrap();
+        let col_b = sheet.column_dimensions.get("B").unwrap();
+        assert!(col_b.width > 25.0);
+    }
+
+    #[test]
+    fn set_number_format_maps_indian_presets() {
+        let workspace = testing::empty_workspace("inr_fmt");
+        let mut wb = ferroxl::Workbook::new();
+        let sheet = wb.active_sheet_mut().unwrap();
+        sheet
+            .set("A1", ferroxl::CellValue::Number(1234567.89))
+            .unwrap();
+        sheet
+            .set("A2", ferroxl::CellValue::Number(98765432.10))
+            .unwrap();
+        workspace.save(wb, "test_inr.xlsx").unwrap();
+
+        let args = Args::new(&json!({
+            "path": "test_inr.xlsx",
+            "range": "A1:A2",
+            "format": "indian"
+        }));
+        let (summary, payload) = set_number_format(&workspace, &args).unwrap();
+        assert!(summary.contains("set indian on 2 cell(s)"), "{summary}");
+        assert_eq!(payload["format"], json!("indian"));
+        assert_eq!(
+            payload["resolved_format"],
+            json!(ferroxl::styles::NumberFormat::FORMAT_NUMBER_INDIAN)
+        );
     }
 }

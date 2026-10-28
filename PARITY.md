@@ -366,8 +366,8 @@ workbook using them loaded wrong and saved wrong without saying so:
 
 ### The `ferroxl-mcp` server
 
-Not part of openpyxl. 41 tools over JSON-RPC 2.0 on stdio, grouped as inspection (17),
-structure (9), values (4), layout (4), formatting (4) and media and annotations (3). See the
+Not part of openpyxl. 50 tools over JSON-RPC 2.0 on stdio, grouped as inspection and reconciliation (24),
+structure (9), values (5), layout (5), formatting (4) and media and annotations (3). See the
 [README](README.md#the-mcp-server).
 
 ## Pending
@@ -451,6 +451,7 @@ as written.
 | | cell XML | metadata part |
 | --- | --- | --- |
 | ferroxl 0.1.10 | `<c r="A3"><f>SEQUENCE(3)</f><v></v></c>` | none |
+| ferroxl 0.2.0 | `<c r="A3"><f>_xlfn.SEQUENCE(3)</f><v></v></c>` | none (automatic `_xlfn.` prefixing) |
 | openpyxl 3.1.5 | identical, byte for byte | none |
 | XlsxWriter 3.2.9 | `<c r="A3" cm="1"><f t="array" ref="A3">_xlfn.SEQUENCE(3)</f><v>0</v></c>` | `xl/metadata.xml` |
 
@@ -468,9 +469,10 @@ differs between the three.
 `=LET(...)`, `=XLOOKUP(...)` or any other post-2007 function gets a workbook that opens and
 looks fine, and shows `#NAME?` in every one of those cells.
 
-**What to do instead, and it works today.** Write the stored name: `=_xlfn.SEQUENCE(3)` is
-stored verbatim as `_xlfn.SEQUENCE(3)`, which is the form Excel resolves. The prefix is not
-interpreted or stripped on the way through, so passing it is sufficient.
+**Status in 0.2.0.** ferroxl now automatically applies the `_xlfn.` prefix to all future
+functions (including `SEQUENCE`, `XLOOKUP`, `FILTER`, `UNIQUE`, `SORT`, `CONCAT`, `TEXTJOIN`,
+etc.) when serialising formulas in worksheet `<f>` elements. This prevents `#NAME?` errors in
+Excel without requiring caller-side prefixing.
 
 **Why this is recorded rather than fixed.** A correct fix needs a list of the future functions,
 a second list of the dynamic-array subset, `cm` on the affected cells, a new part with its

@@ -172,7 +172,7 @@ pub fn add_icon_set(workspace: &Workspace, args: &Args) -> Handled {
 
 /// Define an Excel table over a range.
 pub fn add_table(workspace: &Workspace, args: &Args) -> Handled {
-    use ferroxl::worksheet::table::{Table, TableStyleInfo};
+    use ferroxl::worksheet::table::{Table, TableStyleInfo, TOTALS_ROW_FUNCTIONS};
     let (mut workbook, _) = open_for_edit(workspace, args)?;
     let index = crate::handlers::sheet_index(&workbook, args)?;
     let range = args.require_str("range")?;
@@ -182,7 +182,10 @@ pub fn add_table(workspace: &Workspace, args: &Args) -> Handled {
     if !args.opt_bool("header_row", true) {
         table.set_header_row(false);
     }
-    if args.opt_bool("totals_row", false) {
+    let show_totals = args.opt_bool("show_totals", false)
+        || args.opt_bool("totals_row", false)
+        || args.opt_object("total_functions").is_some();
+    if show_totals {
         table.set_totals_row(true);
     }
     let style = match args.opt_str("style") {
@@ -197,6 +200,27 @@ pub fn add_table(workspace: &Workspace, args: &Args) -> Handled {
         workbook.worksheets[index]
             .add_table(table)
             .map_err(|e| e.to_string())?;
+
+        if let Some(t_funcs) = args.opt_object("total_functions") {
+            if let Some(tbl) = workbook.worksheets[index].table_mut(&name) {
+                for (col_name, func_val) in t_funcs {
+                    if let Some(func_str) = func_val.as_str() {
+                        let func_str_lower = func_str.to_lowercase();
+                        for col in &mut tbl.columns {
+                            if col.name.eq_ignore_ascii_case(col_name) {
+                                for known in TOTALS_ROW_FUNCTIONS {
+                                    if known.eq_ignore_ascii_case(&func_str_lower) {
+                                        col.totals_row_function = Some((*known).to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // `column_names` borrows from the worksheet, so the names are copied out here. A
         // `Vec<&str>` would keep the whole workbook borrowed and the save below would not
         // compile -- which is the type system correctly saying the borrow outlives the sheet.
@@ -218,7 +242,7 @@ pub fn add_table(workspace: &Workspace, args: &Args) -> Handled {
             "Table {name} over {range} with columns {}",
             columns.join(", ")
         ),
-        json!({ "name": name, "range": range, "columns": columns }),
+        json!({ "name": name, "range": range, "columns": columns, "totals_row": show_totals }),
     ))
 }
 
@@ -382,8 +406,14 @@ pub fn set_cell(workspace: &Workspace, args: &Args) -> Handled {
 /// Write a block of values.
 pub fn write_cells(workspace: &Workspace, args: &Args) -> Handled {
     let path = args.require_str("path")?;
-    let start = args.require_str("start")?;
-    let rows = args.require_array("rows")?;
+    let start = args
+        .opt_str("start")
+        .or_else(|| args.opt_str("start_cell"))
+        .ok_or_else(|| "start (or start_cell) is required".to_string())?;
+    let rows = args
+        .opt_array("rows")
+        .or_else(|| args.opt_array("values"))
+        .ok_or_else(|| "rows (or values) is required".to_string())?;
     let (mut workbook, index) = open_for_edit(workspace, args)?;
 
     let (start_column, start_row) = ferroxl::coordinate_from_string(&start).map_err(err)?;
@@ -410,6 +440,52 @@ pub fn write_cells(workspace: &Workspace, args: &Args) -> Handled {
     Ok((
         summary,
         json!({ "path": path, "sheet": name, "start": start, "cells_written": written }),
+    ))
+}
+
+/// Write a 2D matrix of values starting at a top-left cell.
+pub fn write_range(workspace: &Workspace, args: &Args) -> Handled {
+    let path = args.require_str("path")?;
+    let start = args
+        .opt_str("start_cell")
+        .or_else(|| args.opt_str("start"))
+        .ok_or_else(|| "start_cell (or start) is required".to_string())?;
+    let rows = args
+        .opt_array("values")
+        .or_else(|| args.opt_array("rows"))
+        .ok_or_else(|| "values (or rows) is required".to_string())?;
+    let (mut workbook, index) = open_for_edit(workspace, args)?;
+
+    let (start_column, start_row) = ferroxl::coordinate_from_string(&start).map_err(err)?;
+    let start_column = ferroxl::column_index_from_string(&start_column).map_err(err)?;
+    let mut written = 0usize;
+    for (row_offset, row) in rows.iter().enumerate() {
+        let cells = row
+            .as_array()
+            .ok_or_else(|| "every entry in values/rows must itself be an array".to_string())?;
+        for (column_offset, raw) in cells.iter().enumerate() {
+            let value = values::from_json(raw).map_err(|e| e.0)?;
+            let letter =
+                ferroxl::get_column_letter(start_column + column_offset as u32).map_err(err)?;
+            let coordinate = format!("{letter}{}", start_row + row_offset as u32);
+            workbook.worksheets[index]
+                .set(&coordinate, value)
+                .map_err(err)?;
+            written += 1;
+        }
+    }
+    let name = workbook.worksheets[index].title().to_string();
+    workspace.save(workbook, &path)?;
+    let summary = format!("wrote {written} cells in range from {start} on {name}");
+    Ok((
+        summary,
+        json!({
+            "path": path,
+            "sheet": name,
+            "start_cell": start,
+            "cells_written": written,
+            "rows_written": rows.len()
+        }),
     ))
 }
 
@@ -915,11 +991,77 @@ mod tests {
             "add_table",
             "describe_table",
             "set_gradient_fill",
+            "write_range",
         ] {
             assert!(
                 crate::tools::find(name).is_some(),
                 "{name} is not in the catalogue"
             );
         }
+    }
+
+    #[test]
+    fn write_range_writes_2d_matrix_of_cells() {
+        let workspace = testing::empty_workspace("write_range");
+        let wb = ferroxl::Workbook::new();
+        workspace.save(wb, "matrix.xlsx").unwrap();
+
+        let args = Args::new(&json!({
+            "path": "matrix.xlsx",
+            "start_cell": "B2",
+            "values": [
+                ["Date", "Description", "Amount"],
+                ["2025-08-01", "Cheque Book Chg", 125.0],
+                ["2025-08-02", "Kaithu Store", 21600.0]
+            ]
+        }));
+        let (summary, payload) = write_range(&workspace, &args).unwrap();
+        assert!(summary.contains("wrote 9 cells"), "{summary}");
+        assert_eq!(payload["cells_written"], json!(9));
+        assert_eq!(payload["rows_written"], json!(3));
+
+        let reloaded = workspace
+            .load("matrix.xlsx", ferroxl::LoadOptions::default())
+            .unwrap();
+        let sheet = reloaded.active_sheet().unwrap();
+        assert_eq!(sheet.cell_value("B2").unwrap().as_text(), Some("Date"));
+        assert_eq!(
+            sheet.cell_value("D3").unwrap(),
+            ferroxl::CellValue::Number(125.0)
+        );
+    }
+
+    #[test]
+    fn add_table_supports_show_totals_and_total_functions() {
+        let workspace = testing::empty_workspace("tbl_totals");
+        let mut wb = ferroxl::Workbook::new();
+        let sheet = wb.active_sheet_mut().unwrap();
+        sheet.set("A1", ferroxl::CellValue::text("Item")).unwrap();
+        sheet.set("B1", ferroxl::CellValue::text("Amount")).unwrap();
+        sheet.set("A2", ferroxl::CellValue::text("Widget")).unwrap();
+        sheet.set("B2", ferroxl::CellValue::Number(100.0)).unwrap();
+        workspace.save(wb, "table_totals.xlsx").unwrap();
+
+        let args = Args::new(&json!({
+            "path": "table_totals.xlsx",
+            "range": "A1:B2",
+            "name": "ExpensesTable",
+            "show_totals": true,
+            "total_functions": {
+                "Amount": "sum"
+            }
+        }));
+        let (summary, payload) = add_table(&workspace, &args).unwrap();
+        assert!(summary.contains("ExpensesTable"), "{summary}");
+        assert_eq!(payload["totals_row"], json!(true));
+
+        let reloaded = workspace
+            .load("table_totals.xlsx", ferroxl::LoadOptions::default())
+            .unwrap();
+        let sheet = reloaded.active_sheet().unwrap();
+        let tbl = sheet.table("ExpensesTable").expect("table exists");
+        assert_eq!(tbl.totals_row_shown, Some(true));
+        let amount_col = tbl.columns.iter().find(|c| c.name == "Amount").unwrap();
+        assert_eq!(amount_col.totals_row_function.as_deref(), Some("sum"));
     }
 }

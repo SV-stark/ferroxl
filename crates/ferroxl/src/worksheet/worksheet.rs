@@ -760,6 +760,11 @@ impl Worksheet {
         self.tables.get(name)
     }
 
+    /// The table with this name, mutably.
+    pub fn table_mut(&mut self, name: &str) -> Option<&mut crate::worksheet::table::Table> {
+        self.tables.get_mut(name)
+    }
+
     /// Add an image to the sheet's drawing.
     pub fn add_image(&mut self, image: Image) {
         self.images.push(image);

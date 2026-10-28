@@ -69,7 +69,22 @@ pub fn from_text(text: &str) -> Result<CellValue, ValueError> {
     if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
         return Ok(CellValue::Date(date));
     }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%d-%m-%Y") {
+        return Ok(CellValue::Date(date));
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%d/%m/%Y") {
+        return Ok(CellValue::Date(date));
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%d.%m.%Y") {
+        return Ok(CellValue::Date(date));
+    }
     if let Ok(datetime) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
+        return Ok(CellValue::DateTime(datetime));
+    }
+    if let Ok(datetime) = NaiveDateTime::parse_from_str(trimmed, "%d-%m-%Y %H:%M:%S") {
+        return Ok(CellValue::DateTime(datetime));
+    }
+    if let Ok(datetime) = NaiveDateTime::parse_from_str(trimmed, "%d/%m/%Y %H:%M:%S") {
         return Ok(CellValue::DateTime(datetime));
     }
     if let Ok(time) = NaiveTime::parse_from_str(trimmed, "%H:%M:%S") {
@@ -167,8 +182,20 @@ mod tests {
             from_json(&json!("2010-01-18")).unwrap(),
             CellValue::Date(NaiveDate::from_ymd_opt(2010, 1, 18).unwrap())
         );
+        assert_eq!(
+            from_json(&json!("18-01-2010")).unwrap(),
+            CellValue::Date(NaiveDate::from_ymd_opt(2010, 1, 18).unwrap())
+        );
+        assert_eq!(
+            from_json(&json!("18/01/2010")).unwrap(),
+            CellValue::Date(NaiveDate::from_ymd_opt(2010, 1, 18).unwrap())
+        );
         assert!(matches!(
             from_json(&json!("2010-01-18T14:15:20")).unwrap(),
+            CellValue::DateTime(_)
+        ));
+        assert!(matches!(
+            from_json(&json!("18-01-2010 14:15:20")).unwrap(),
             CellValue::DateTime(_)
         ));
         assert!(matches!(

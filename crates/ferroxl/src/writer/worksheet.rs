@@ -522,11 +522,13 @@ pub fn write_row(
                     } else {
                         let body = value.as_text().unwrap_or_default();
                         let body = body.strip_prefix('=').unwrap_or(body).to_string();
+                        let body = crate::formula::eval::prefix_future_functions(&body);
                         doc.tag("f", attribute_refs(&formula_attributes), Some(&body));
                     }
                 } else {
                     let body = value.as_text().unwrap_or_default();
                     let body = body.strip_prefix('=').unwrap_or(body).to_string();
+                    let body = crate::formula::eval::prefix_future_functions(&body);
                     doc.tag("f", [] as [(&str, &str); 0], Some(&body));
                 }
                 // The value half of a formula cell. Excel writes an empty `<v/>` when it has nothing cached,
@@ -956,6 +958,14 @@ mod tests {
         assert_eq!(cells[1].find_text("v", ""), "42");
         assert_eq!(cells[2].get("t"), Some("b"));
         assert_eq!(cells[2].find_text("v", ""), "1");
+    }
+
+    #[test]
+    fn modern_formulas_are_prefixed_with_xlfn() {
+        let mut sheet = new_sheet();
+        sheet.set("A1", "=SEQUENCE(5)").unwrap();
+        let xml = write_one(&sheet);
+        assert!(xml.contains("<f>_xlfn.SEQUENCE(5)</f>"), "got {xml}");
     }
 
     #[test]
