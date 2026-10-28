@@ -62,6 +62,9 @@ VALUES = {
         "start_cell": "A1",
         "values": [["X", 1]],
     },
+    "sql_query": {
+        "query": "SELECT * FROM [Data]",
+    },
 }
 
 SHARED = {

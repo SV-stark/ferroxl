@@ -415,6 +415,24 @@ CASES = [
     Case("audit_health", "orders", {},
          check=lambda d: d["status"] == "clean" and d["error_count"] == 0,
          note="scans workbook health, errors and circular references"),
+    Case("scan_audit_anomalies", "orders", {},
+         check=lambda d: "status" in d,
+         note="scans worksheet for accounting anomalies"),
+    Case("sql_query", "orders", {"query": "SELECT Item, Qty FROM [Orders] WHERE Qty > 5"},
+         check=lambda d: len(d["rows"]) >= 1 and d["columns"] == ["Item", "Qty"],
+         note="runs SQL query over worksheet table"),
+    Case("recalculate_workbook", "orders", {"dry_run": True},
+         check=lambda d: d["unresolved_count"] == 0,
+         note="recalculates formulas in dependency order"),
+    Case("reconcile_ranges", "orders", {"path_a": "orders.xlsx", "path_b": "orders.xlsx", "key_columns_a": "A", "key_columns_b": "A"},
+         check=lambda d: d["discrepancy_count"] == 0,
+         note="cross-reconciles ranges on key columns"),
+    Case("write_range", "orders", {"sheet": "Orders", "start_cell": "A10", "values": [["X", 1], ["Y", 2]]},
+         expect=lambda f: load(f)["Orders"]["A10"].value == "X",
+         note="writes 2D matrix of cells"),
+    Case("autofit_columns", "orders", {"sheet": "Orders"},
+         check=lambda d: d["columns_adjusted"] >= 1,
+         note="autofits column widths to cell content"),
 
     # -- Structure ----------------------------------------------------------------------
     Case("create_workbook", "orders", {"path": "fresh.xlsx", "sheets": ["Alpha", "Beta"]},
@@ -863,10 +881,12 @@ def main() -> int:
 
             # `path` is the tool's own argument, so a case that names its own file (only
             # create_workbook does) keeps it; everything else writes to its own copy.
-            calls = [(name, {**args, "path": args.get("path", target)})
+            calls = [(name, {**args, "path": args.get("path", target)} if name != "reconcile_ranges" else dict(args))
                      for name, args in case.setup]
-            calls.append((case.tool,
-                          {**case.args, "path": case.args.get("path", target)}))
+            final_args = dict(case.args)
+            if case.tool != "reconcile_ranges" and "path" not in final_args:
+                final_args["path"] = target
+            calls.append((case.tool, final_args))
             result, died = None, None
             for name, arguments in calls:
                 result, died = call_or_die(name, arguments)

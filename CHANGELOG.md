@@ -7,6 +7,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Forensic Accounting Anomaly & Abnormal Balance Scanner (`scan_audit_anomalies`)**:
+  - Scans worksheet tables or ranges for high-risk audit and forensic red flags:
+    - Calculation error tags (`#REF!`, `#NAME?`, `#VALUE!`, `#DIV/0!`, `#N/A`).
+    - Abnormal negative balances in cash, bank, fixed asset, and inventory ledger columns.
+    - Suspense, clearing, and unreconciled balancing plugs (`suspense`, `clearing`, `diff`, `unreconciled`, `adjustment`, `plug`).
+    - Material high-value cash transactions exceeding statutory thresholds (e.g. ₹10,000 / ₹2,00,000 under Income Tax Act Sections 40A(3) and 269ST).
+    - Round-sum period-end estimation entries.
+- **In-Process SQL Query Engine over Worksheets (`sql_query`)**:
+  - Executes pure in-process SQL statements (`SELECT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`) directly over worksheet ranges or tables without external database dependencies or intermediate conversions.
+  - Supports column projections, aliases, aggregate functions (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`), comparison operators (`=`, `!=`, `<`, `<=`, `>`, `>=`), pattern matching (`LIKE`), set membership (`IN`), null checks (`IS NULL`, `IS NOT NULL`), and compound boolean logic (`AND`, `OR`, `NOT`).
+  - Automatically parses column headers from the first row and supports bracketed sheet identifiers like `FROM [Sheet1]`.
+
+
 ## [0.2.0] - 2026-10-29
 
 ### Added

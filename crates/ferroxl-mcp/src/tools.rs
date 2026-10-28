@@ -390,6 +390,41 @@ fn build_catalogue() -> Vec<ToolSpec> {
                 &["path_a", "path_b", "key_columns_a", "key_columns_b"],
             ),
         },
+        ToolSpec {
+            name: "scan_audit_anomalies",
+            description: "Audit worksheet for accounting anomalies, suspicious entries, and red flags: \
+                          negative balances in asset/cash columns, suspense/unreconciled plug items, \
+                          high-value cash transactions exceeding statutory thresholds, round-sum \
+                          estimates, and broken calculation errors.",
+            input_schema: object(
+                &[
+                    ("path", string("Path to the workbook.")),
+                    ("sheet", string("Sheet to audit. Defaults to the first sheet.")),
+                    ("range", string("Cell range to audit. Defaults to the used range.")),
+                    ("negative_balance_headers", string("Comma-separated column names or letters that must never be negative (e.g. 'Cash, Bank, Closing Balance, Stock'). Flags negative numbers in these columns.")),
+                    ("round_sum_threshold", number("Minimum amount to flag as suspicious round-sum entry (multiples of 1,000, 5,000, 10,000). Defaults to 10000.0.")),
+                    ("suspense_keywords", string("Comma-separated keywords identifying balancing plugs (e.g. 'suspense, plug, unreconciled, difference, clearing'). Defaults to standard audit plug terms.")),
+                    ("high_value_cash_threshold", number("Threshold to flag high-value cash/self transactions (e.g. Section 40A(3) 10000.0 or CBO petty cash 2000.0). Defaults to 10000.0.")),
+                ],
+                &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "sql_query",
+            description: "Run in-process SQL queries directly over worksheet tables and cell ranges \
+                          supporting SELECT (with expressions, aliases, COUNT, SUM, AVG, MIN, MAX), \
+                          FROM [Sheet] or [Sheet!Range], WHERE (comparisons, LIKE, IN, IS NULL, AND, OR), \
+                          GROUP BY, HAVING, ORDER BY [ASC|DESC], and LIMIT / OFFSET.",
+            input_schema: object(
+                &[
+                    ("path", string("Path to the workbook.")),
+                    ("query", string("SQL query string (e.g. 'SELECT Narration, SUM(Amount) as Total FROM [FY] WHERE Amount > 1000 GROUP BY Narration ORDER BY Total DESC LIMIT 10').")),
+                    ("sheet", string("Default sheet name if not specified in the FROM clause.")),
+                    ("range", string("Default cell range if not specified in the FROM clause. Defaults to the used range.")),
+                ],
+                &["path", "query"],
+            ),
+        },
         // -- Structure ------------------------------------------------------------------
         ToolSpec {
             name: "create_workbook",

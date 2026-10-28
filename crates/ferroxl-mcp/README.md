@@ -62,12 +62,12 @@ The server speaks JSON-RPC 2.0 over stdio, one message per line.
 
 ## Tools
 
-50 tools, in six groups. To see the arguments each one takes, list them from your agent, or
+52 tools, in six groups. To see the arguments each one takes, list them from your agent, or
 read `crates/ferroxl-mcp/src/tools.rs`.
 
 **Inspection & Reconciliation** — `list_sheets`, `describe_sheet`, `read_cells`, `read_range_markdown`,
 `read_formulas`, `get_column_by_header`, `trace_precedents`, `trace_dependents`,
-`check_circular_references`, `audit_health`, `diff_workbooks`, `evaluate_formula`,
+`check_circular_references`, `audit_health`, `scan_audit_anomalies`, `sql_query`, `diff_workbooks`, `evaluate_formula`,
 `recalculate_workbook`, `reconcile_ranges`, `add_data_bar`, `add_icon_set`, `add_table`,
 `describe_table`, `set_gradient_fill`, `search_values`, `summarize_range`, `list_comments`,
 `list_named_ranges`, `export_csv`.
@@ -93,7 +93,7 @@ the next decision and the list would only consume the context window needed to m
 
 The tracing and auditing tools answer what openpyxl cannot at all: which cells feed a cell, which
 formulas would go stale if one changed, every circular reference as a closed path, forensic overwrites
-of formulas with hardcoded constants (`diff_workbooks`), and cross-workbook reconciliation joins (`reconcile_ranges`).
+of formulas with hardcoded constants (`diff_workbooks`), cross-workbook reconciliation joins (`reconcile_ranges`), forensic anomaly detection (`scan_audit_anomalies`), and in-process SQL queries over worksheet ranges (`sql_query`).
 
 ## Values
 

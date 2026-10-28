@@ -1360,6 +1360,264 @@ pub fn reconcile_ranges(workspace: &Workspace, args: &Args) -> Handled {
     ))
 }
 
+/// Audit worksheet for accounting anomalies, suspicious entries, and red flags.
+pub fn scan_audit_anomalies(workspace: &Workspace, args: &Args) -> Handled {
+    let workbook = open(workspace, args)?;
+    let index = sheet_index(&workbook, args)?;
+    let sheet = &workbook.worksheets[index];
+    let range = used_range(sheet, args)?;
+
+    let rows = sheet.range_values(&range).map_err(err)?;
+    if rows.is_empty() {
+        return Ok((
+            format!(
+                "Audit scan for {} sheet '{}': range {} is empty",
+                args.require_str("path").unwrap_or_default(),
+                sheet.title,
+                range
+            ),
+            json!({
+                "status": "clean",
+                "total_anomalies": 0,
+                "anomalies": [],
+            }),
+        ));
+    }
+
+    let start_cell = range.split(':').next().unwrap_or("A1");
+    let (start_col_letter, start_row) = ferroxl::coordinate_from_string(start_cell).map_err(err)?;
+    let start_col = ferroxl::column_index_from_string(&start_col_letter).map_err(err)?;
+
+    // Headers are in rows[0]
+    let headers: Vec<String> = rows[0]
+        .iter()
+        .map(|c| values::to_display(c).trim().to_string())
+        .collect();
+
+    // Negative balance headers to inspect
+    let neg_headers_spec = args.opt_str("negative_balance_headers");
+    let mut neg_cols = std::collections::BTreeSet::new();
+
+    if let Some(spec) = neg_headers_spec {
+        if let Ok((cols, _)) = resolve_columns(&rows[0], &spec) {
+            for c in cols {
+                neg_cols.insert(c);
+            }
+        }
+    } else {
+        // Auto-detect cash/asset/inventory/closing headers
+        for (idx, h) in headers.iter().enumerate() {
+            let lower = h.to_lowercase();
+            if lower.contains("cash")
+                || lower.contains("bank")
+                || lower.contains("closing")
+                || lower.contains("stock")
+                || lower.contains("inventory")
+                || lower.contains("asset")
+                || lower.contains("नकद")
+                || lower.contains("हाथ में")
+                || lower.contains("रोकड़")
+                || lower.contains("बैलेंस")
+                || lower.contains("शेष")
+            {
+                neg_cols.insert(idx);
+            }
+        }
+    }
+
+    let round_sum_threshold = args.opt_number("round_sum_threshold").unwrap_or(10000.0).abs();
+    let high_cash_threshold = args.opt_number("high_value_cash_threshold").unwrap_or(10000.0).abs();
+
+    let suspense_keywords_raw = args.opt_str("suspense_keywords");
+    let suspense_keywords: Vec<String> = match suspense_keywords_raw {
+        Some(s) => s
+            .split(',')
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect(),
+        None => vec![
+            "suspense".into(),
+            "unreconciled".into(),
+            "plug".into(),
+            "difference".into(),
+            "clearing".into(),
+            "अंतर".into(),
+            "उचंत".into(),
+        ],
+    };
+
+    let mut anomalies = Vec::new();
+    let mut critical_count = 0usize;
+    let mut high_count = 0usize;
+    let mut medium_count = 0usize;
+    let mut low_count = 0usize;
+
+    for (r_offset, row) in rows.iter().enumerate().skip(1) {
+        let current_row_num = start_row + r_offset as u32;
+        let row_text = row
+            .iter()
+            .map(|c| values::to_display(c).to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        // Check if row matches suspense keyword
+        let mut row_has_suspense = false;
+        let mut matched_suspense_keyword = String::new();
+        for kw in &suspense_keywords {
+            if row_text.contains(kw) {
+                row_has_suspense = true;
+                matched_suspense_keyword = kw.clone();
+                break;
+            }
+        }
+
+        // Check if row is cash/self transaction
+        let row_is_cash = row_text.contains("cash")
+            || row_text.contains("self")
+            || row_text.contains("नकद")
+            || row_text.contains("हाथ में");
+
+        for (c_offset, cell) in row.iter().enumerate() {
+            let col_num = start_col + c_offset as u32;
+            let col_letter = ferroxl::get_column_letter(col_num).unwrap_or_else(|_| "A".into());
+            let coord = format!("{}{}", col_letter, current_row_num);
+            let col_header = headers
+                .get(c_offset)
+                .cloned()
+                .unwrap_or_else(|| col_letter.clone());
+
+            // 1. Check for calculation / broken formula errors
+            match cell {
+                CellValue::Error(code) => {
+                    critical_count += 1;
+                    anomalies.push(json!({
+                        "coordinate": coord,
+                        "row": current_row_num,
+                        "column": col_header,
+                        "kind": "broken_calculation",
+                        "severity": "critical",
+                        "value": code,
+                        "details": format!("Cell contains calculation error {}", code),
+                    }));
+                }
+                CellValue::Formula(f)
+                    if f.contains("#REF!")
+                        || f.contains("#NAME?")
+                        || f.contains("#VALUE!")
+                        || f.contains("#DIV/0!") =>
+                {
+                    high_count += 1;
+                    anomalies.push(json!({
+                        "coordinate": coord,
+                        "row": current_row_num,
+                        "column": col_header,
+                        "kind": "broken_formula_syntax",
+                        "severity": "high",
+                        "value": f,
+                        "details": format!("Formula contains broken error code: {}", f),
+                    }));
+                }
+                _ => {}
+            }
+
+            let num_val = parse_numeric_cell(cell);
+
+            // 2. Check for negative balances in asset/cash columns
+            if neg_cols.contains(&c_offset) && num_val < -0.001 {
+                critical_count += 1;
+                anomalies.push(json!({
+                    "coordinate": coord,
+                    "row": current_row_num,
+                    "column": col_header.clone(),
+                    "kind": "negative_asset_balance",
+                    "severity": "critical",
+                    "value": num_val,
+                    "details": format!("Abnormal negative balance of {:.2} in asset/cash column '{}'", num_val, col_header),
+                }));
+            }
+
+            // 3. Check for suspense / balancing plug entries
+            if row_has_suspense && num_val.abs() > 0.001 {
+                high_count += 1;
+                anomalies.push(json!({
+                    "coordinate": coord,
+                    "row": current_row_num,
+                    "column": col_header.clone(),
+                    "kind": "suspense_plug_entry",
+                    "severity": "high",
+                    "value": num_val,
+                    "details": format!("Suspense/plug entry of {:.2} detected matching keyword '{}'", num_val, matched_suspense_keyword),
+                }));
+            }
+
+            // 4. Check for high-value cash transactions
+            if row_is_cash && num_val >= high_cash_threshold {
+                medium_count += 1;
+                anomalies.push(json!({
+                    "coordinate": coord,
+                    "row": current_row_num,
+                    "column": col_header.clone(),
+                    "kind": "high_value_cash",
+                    "severity": "medium",
+                    "value": num_val,
+                    "details": format!("Cash transaction of {:.2} exceeds statutory threshold of {:.2}", num_val, high_cash_threshold),
+                }));
+            }
+
+            // 5. Check for round-sum estimates
+            if num_val >= round_sum_threshold {
+                let rounded = num_val.round();
+                if (num_val - rounded).abs() < 0.001 {
+                    let int_val = rounded as i64;
+                    if int_val % 1000 == 0 {
+                        low_count += 1;
+                        anomalies.push(json!({
+                            "coordinate": coord,
+                            "row": current_row_num,
+                            "column": col_header.clone(),
+                            "kind": "round_sum_entry",
+                            "severity": "low",
+                            "value": num_val,
+                            "details": format!("Round-sum entry of {:.2} (multiple of 1,000) may indicate estimated/unvouched posting", num_val),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    let status = if anomalies.is_empty() {
+        "clean"
+    } else {
+        "anomalies_detected"
+    };
+    let summary = format!(
+        "Audit scan for {} sheet '{}': {} anomaly(ies) found ({} critical, {} high, {} medium, {} low)",
+        args.require_str("path").unwrap_or_default(),
+        sheet.title,
+        anomalies.len(),
+        critical_count,
+        high_count,
+        medium_count,
+        low_count
+    );
+
+    Ok((
+        summary,
+        json!({
+            "status": status,
+            "total_anomalies": anomalies.len(),
+            "by_severity": {
+                "critical": critical_count,
+                "high": high_count,
+                "medium": medium_count,
+                "low": low_count
+            },
+            "anomalies": anomalies
+        }),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1769,5 +2027,42 @@ mod tests {
         assert_eq!(payload["discrepancy_count"], json!(1));
         assert_eq!(payload["missing_in_comparison_count"], json!(1));
         assert_eq!(payload["missing_in_baseline_count"], json!(1));
+    }
+
+    #[test]
+    fn scan_audit_anomalies_detects_accounting_red_flags() {
+        let workspace = testing::workspace();
+        let mut wb = ferroxl::Workbook::new();
+        let s = wb.active_sheet_mut().unwrap();
+        s.set("A1", ferroxl::CellValue::text("Particulars")).unwrap();
+        s.set("B1", ferroxl::CellValue::text("Cash Balance")).unwrap();
+        s.set("C1", ferroxl::CellValue::text("Narration")).unwrap();
+
+        // Row 2: Negative cash balance
+        s.set("A2", ferroxl::CellValue::text("Closing Cash")).unwrap();
+        s.set("B2", ferroxl::CellValue::Number(-500.0)).unwrap();
+        s.set("C2", ferroxl::CellValue::text("Cash in hand")).unwrap();
+
+        // Row 3: Suspense plug entry
+        s.set("A3", ferroxl::CellValue::text("Unreconciled plug")).unwrap();
+        s.set("B3", ferroxl::CellValue::Number(95216.0)).unwrap();
+        s.set("C3", ferroxl::CellValue::text("Difference to balance")).unwrap();
+
+        // Row 4: High value cash self withdrawal
+        s.set("A4", ferroxl::CellValue::text("Self Withdrawal")).unwrap();
+        s.set("B4", ferroxl::CellValue::Number(40000.0)).unwrap();
+        s.set("C4", ferroxl::CellValue::text("Paid by CASH to SELF")).unwrap();
+
+        workspace.save(wb, "audit_test.xlsx").unwrap();
+
+        let args = Args::new(&json!({
+            "path": "audit_test.xlsx",
+            "round_sum_threshold": 10000.0,
+            "high_value_cash_threshold": 10000.0,
+        }));
+        let (summary, payload) = scan_audit_anomalies(&workspace, &args).unwrap();
+        assert!(summary.contains("anomaly(ies) found"), "{summary}");
+        assert_eq!(payload["status"], json!("anomalies_detected"));
+        assert!(payload["total_anomalies"].as_u64().unwrap() >= 3);
     }
 }

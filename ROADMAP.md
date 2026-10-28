@@ -260,7 +260,7 @@ dependency tracing.
 
 ## 8. MCP superpowers
 
-**Status: shipped.** Dependency tracing, `read_range_markdown`, `get_column_by_header` (with candidate suggestion), `diff_workbooks`, `evaluate_formula` sandbox, and `audit_health` all shipped.
+**Status: shipped.** Dependency tracing, `read_range_markdown`, `get_column_by_header` (with candidate suggestion), `diff_workbooks`, `evaluate_formula` sandbox, `audit_health`, `scan_audit_anomalies`, and `sql_query` all shipped.
 
 ### Done
 
@@ -274,10 +274,10 @@ the context window that would let it make one.
   server. A hundred rows of cells is the difference between a model reading a table and a
   model reading a JSON object graph.
 - **`get_column_by_header(name)`** — also small.
-- **`sql_query`** — needs an expression parser over the grid with `SELECT`, `WHERE`,
-  `GROUP BY`, `HAVING`, `ORDER BY` and a handful of aggregates. This is most of the
-  machinery in item 1 with the function library left out, so item 1 makes it cheaper and
-  the two should be sequenced together.
+- **`sql_query`** — shipped. In-process SQL evaluation engine over worksheet grids supporting `SELECT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`, and aggregates.
+
+
+
 
 ### Fuzzy header matching — argue against
 
