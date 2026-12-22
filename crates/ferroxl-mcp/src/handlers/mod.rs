@@ -8,6 +8,7 @@ mod edit;
 mod format;
 mod inspect;
 mod media;
+mod session;
 mod sql;
 
 use ferroxl::{LoadOptions, Workbook};
@@ -54,6 +55,11 @@ pub fn call(
         "reconcile_ranges" => inspect::reconcile_ranges(workspace, &args),
         "scan_audit_anomalies" => inspect::scan_audit_anomalies(workspace, &args),
         "sql_query" => sql::sql_query(workspace, &args),
+        "open_session" => session::open_session(workspace, &args),
+        "save_session" => session::save_session(workspace, &args),
+        "close_session" => session::close_session(workspace, &args),
+        "list_sessions" => session::list_sessions(workspace, &args),
+        "sort_range" => edit::sort_range(workspace, &args),
         "create_workbook" => edit::create_workbook(workspace, &args),
         "add_data_bar" => edit::add_data_bar(workspace, &args),
         "add_icon_set" => edit::add_icon_set(workspace, &args),

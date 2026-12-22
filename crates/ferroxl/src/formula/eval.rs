@@ -34,45 +34,69 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "ABS",
     "AND",
     "AVERAGE",
+    "CEILING",
     "CHOOSE",
+    "COLUMNS",
     "CONCAT",
     "CONCATENATE",
     "COUNT",
     "COUNTA",
     "COUNTIF",
     "COUNTIFS",
+    "EXP",
     "FALSE",
+    "FIND",
+    "FLOOR",
+    "HLOOKUP",
     "IF",
     "IFERROR",
+    "IFNA",
+    "IFS",
     "INDEX",
     "INT",
     "ISBLANK",
     "ISERROR",
+    "ISLOGICAL",
+    "ISNA",
     "ISNUMBER",
     "ISTEXT",
     "LEFT",
     "LEN",
+    "LN",
+    "LOG",
+    "LOG10",
     "LOWER",
     "MATCH",
     "MAX",
+    "MEDIAN",
+    "MID",
     "MIN",
     "MOD",
     "NOT",
     "OR",
     "POWER",
     "PRODUCT",
+    "PROPER",
+    "REPT",
     "RIGHT",
     "ROUND",
     "ROUNDDOWN",
     "ROUNDUP",
+    "ROWS",
+    "SEARCH",
     "SIGN",
     "SQRT",
+    "SUBSTITUTE",
     "SUM",
     "SUMIF",
     "SUMIFS",
+    "SUMPRODUCT",
+    "SWITCH",
     "TRIM",
     "TRUE",
+    "TRUNC",
     "UPPER",
+    "VALUE",
     "VLOOKUP",
     "XLOOKUP",
 ];
@@ -1033,6 +1057,331 @@ fn call_function(
         "SUMIFS" => return call_sumifs(arguments, sheet, source),
         "COUNTIF" => return call_countif(arguments, sheet, source),
         "COUNTIFS" => return call_countifs(arguments, sheet, source),
+        "HLOOKUP" => return call_hlookup(arguments, sheet, source),
+        "ROWS" => {
+            if arguments.len() != 1 {
+                return Err("ROWS() needs 1 range argument".to_string());
+            }
+            let (_, _, r) = resolve_range(&arguments[0], sheet, source)?;
+            return Ok(CellValue::Number(r as f64));
+        }
+        "COLUMNS" => {
+            if arguments.len() != 1 {
+                return Err("COLUMNS() needs 1 range argument".to_string());
+            }
+            let (_, c, _) = resolve_range(&arguments[0], sheet, source)?;
+            return Ok(CellValue::Number(c as f64));
+        }
+        "IFNA" => {
+            if arguments.len() != 2 {
+                return Err("IFNA() needs 2 arguments".to_string());
+            }
+            let val = eval(&arguments[0], sheet, source)?;
+            if matches!(&val, CellValue::Error(e) if e.eq_ignore_ascii_case("#N/A")) {
+                return eval(&arguments[1], sheet, source);
+            }
+            return Ok(val);
+        }
+        "IFS" => {
+            if arguments.is_empty() || !arguments.len().is_multiple_of(2) {
+                return Err("IFS() needs an even number of condition/value pairs".to_string());
+            }
+            for pair in arguments.as_chunks::<2>().0 {
+                let cond = eval(&pair[0], sheet, source)?;
+                if matches!(to_bool(&cond)?, Some(true)) {
+                    return eval(&pair[1], sheet, source);
+                }
+            }
+            return Ok(error_value("#N/A"));
+        }
+        "SWITCH" => {
+            if arguments.len() < 3 {
+                return Err(
+                    "SWITCH() needs an expression and at least one case/result pair".to_string(),
+                );
+            }
+            let expr = eval(&arguments[0], sheet, source)?;
+            let rest = &arguments[1..];
+            let has_default = rest.len() % 2 == 1;
+            let pairs = if has_default {
+                &rest[..rest.len() - 1]
+            } else {
+                rest
+            };
+            for pair in pairs.as_chunks::<2>().0 {
+                let candidate = eval(&pair[0], sheet, source)?;
+                if values_equal(&expr, &candidate) {
+                    return eval(&pair[1], sheet, source);
+                }
+            }
+            if has_default {
+                return eval(&rest[rest.len() - 1], sheet, source);
+            }
+            return Ok(error_value("#N/A"));
+        }
+        "SUMPRODUCT" => {
+            if arguments.is_empty() {
+                return Err("SUMPRODUCT() needs at least 1 array".to_string());
+            }
+            let mut arrays = Vec::with_capacity(arguments.len());
+            for arg in arguments {
+                let (vals, _, _) = resolve_range(arg, sheet, source)?;
+                arrays.push(vals);
+            }
+            let len = arrays[0].len();
+            if arrays.iter().any(|a| a.len() != len) {
+                return Ok(error_value("#VALUE!"));
+            }
+            let mut sum = 0.0;
+            for i in 0..len {
+                let mut prod = 1.0;
+                for arr in &arrays {
+                    match &arr[i] {
+                        CellValue::Number(n) => prod *= *n,
+                        CellValue::Bool(b) => prod *= if *b { 1.0 } else { 0.0 },
+                        CellValue::Error(e) => return Ok(CellValue::Error(e.clone())),
+                        _ => prod *= 0.0,
+                    }
+                }
+                sum += prod;
+            }
+            return Ok(CellValue::Number(sum));
+        }
+        "MEDIAN" => {
+            let mut nums = Vec::new();
+            for arg in arguments {
+                match resolve_range(arg, sheet, source) {
+                    Ok((values, _, _)) => {
+                        for v in values {
+                            if let CellValue::Number(n) = v {
+                                nums.push(n);
+                            } else if is_error(&v) {
+                                return Ok(v);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let v = eval(arg, sheet, source)?;
+                        if let CellValue::Number(n) = v {
+                            nums.push(n);
+                        } else if is_error(&v) {
+                            return Ok(v);
+                        }
+                    }
+                }
+            }
+            if nums.is_empty() {
+                return Ok(error_value("#NUM!"));
+            }
+            nums.sort_by(f64::total_cmp);
+            let mid = nums.len() / 2;
+            let median = if nums.len() % 2 == 1 {
+                nums[mid]
+            } else {
+                (nums[mid - 1] + nums[mid]) / 2.0
+            };
+            return Ok(CellValue::Number(median));
+        }
+        "ISNA" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let v = vals.first().unwrap_or(&CellValue::None);
+            return Ok(CellValue::Bool(
+                matches!(v, CellValue::Error(e) if e.eq_ignore_ascii_case("#N/A")),
+            ));
+        }
+        "ISLOGICAL" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let v = vals.first().unwrap_or(&CellValue::None);
+            return Ok(CellValue::Bool(matches!(v, CellValue::Bool(_))));
+        }
+        "CEILING" | "FLOOR" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let num = to_number(vals.first().unwrap_or(&CellValue::None))?;
+            let sig = match vals.get(1) {
+                Some(v) => to_number(v)?,
+                None => 1.0,
+            };
+            if sig == 0.0 {
+                return Ok(CellValue::Number(0.0));
+            }
+            let result = if name == "CEILING" {
+                (num / sig).ceil() * sig
+            } else {
+                (num / sig).floor() * sig
+            };
+            return Ok(CellValue::Number(result));
+        }
+        "TRUNC" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let num = to_number(vals.first().unwrap_or(&CellValue::None))?;
+            let digits = match vals.get(1) {
+                Some(v) => to_number(v)? as i32,
+                None => 0,
+            };
+            let factor = 10_f64.powi(digits);
+            return Ok(CellValue::Number((num * factor).trunc() / factor));
+        }
+        "EXP" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let num = to_number(vals.first().unwrap_or(&CellValue::None))?;
+            return Ok(CellValue::Number(num.exp()));
+        }
+        "LN" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let num = to_number(vals.first().unwrap_or(&CellValue::None))?;
+            if num <= 0.0 {
+                return Ok(error_value("#NUM!"));
+            }
+            return Ok(CellValue::Number(num.ln()));
+        }
+        "LOG10" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let num = to_number(vals.first().unwrap_or(&CellValue::None))?;
+            if num <= 0.0 {
+                return Ok(error_value("#NUM!"));
+            }
+            return Ok(CellValue::Number(num.log10()));
+        }
+        "LOG" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let num = to_number(vals.first().unwrap_or(&CellValue::None))?;
+            let base = match vals.get(1) {
+                Some(v) => to_number(v)?,
+                None => 10.0,
+            };
+            if num <= 0.0 || base <= 0.0 || (base - 1.0).abs() < f64::EPSILON {
+                return Ok(error_value("#NUM!"));
+            }
+            return Ok(CellValue::Number(num.log(base)));
+        }
+        "MID" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let text = as_display(vals.first().unwrap_or(&CellValue::None));
+            let start = match vals.get(1) {
+                Some(v) => to_number(v)?,
+                None => return Err("MID() needs start_num".to_string()),
+            };
+            let count = match vals.get(2) {
+                Some(v) => to_number(v)?,
+                None => return Err("MID() needs num_chars".to_string()),
+            };
+            if start < 1.0 || count < 0.0 {
+                return Ok(error_value("#VALUE!"));
+            }
+            let skip = (start as usize).saturating_sub(1);
+            let taken: String = text.chars().skip(skip).take(count as usize).collect();
+            return Ok(CellValue::Text(taken));
+        }
+        "FIND" | "SEARCH" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let needle = as_display(vals.first().unwrap_or(&CellValue::None));
+            let haystack = as_display(vals.get(1).unwrap_or(&CellValue::None));
+            let start = match vals.get(2) {
+                Some(v) => to_number(v)?,
+                None => 1.0,
+            };
+            if start < 1.0 {
+                return Ok(error_value("#VALUE!"));
+            }
+            let skip = (start as usize).saturating_sub(1);
+            let tail: String = haystack.chars().skip(skip).collect();
+            let pos = if name == "FIND" {
+                tail.find(&needle).map(|b| tail[..b].chars().count())
+            } else {
+                tail.to_lowercase()
+                    .find(&needle.to_lowercase())
+                    .map(|b| tail.to_lowercase()[..b].chars().count())
+            };
+            return match pos {
+                Some(offset) => Ok(CellValue::Number((skip + offset + 1) as f64)),
+                None => Ok(error_value("#VALUE!")),
+            };
+        }
+        "SUBSTITUTE" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let text = as_display(vals.first().unwrap_or(&CellValue::None));
+            let old = as_display(vals.get(1).unwrap_or(&CellValue::None));
+            let new = as_display(vals.get(2).unwrap_or(&CellValue::None));
+            if old.is_empty() {
+                return Ok(CellValue::Text(text));
+            }
+            if let Some(inst_val) = vals.get(3) {
+                let instance = to_number(inst_val)? as usize;
+                if instance == 0 {
+                    return Ok(error_value("#VALUE!"));
+                }
+                let mut out = String::new();
+                let mut rest = text.as_str();
+                let mut seen = 0usize;
+                while let Some(pos) = rest.find(&old) {
+                    seen += 1;
+                    out.push_str(&rest[..pos]);
+                    if seen == instance {
+                        out.push_str(&new);
+                    } else {
+                        out.push_str(&old);
+                    }
+                    rest = &rest[pos + old.len()..];
+                }
+                out.push_str(rest);
+                return Ok(CellValue::Text(out));
+            }
+            return Ok(CellValue::Text(text.replace(&old, &new)));
+        }
+        "REPT" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let text = as_display(vals.first().unwrap_or(&CellValue::None));
+            let count = to_number(vals.get(1).unwrap_or(&CellValue::None))?;
+            if count < 0.0 {
+                return Ok(error_value("#VALUE!"));
+            }
+            let times = (count as usize).min(32_767);
+            return Ok(CellValue::Text(text.repeat(times)));
+        }
+        "PROPER" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let text = as_display(vals.first().unwrap_or(&CellValue::None));
+            let mut out = String::with_capacity(text.len());
+            let mut cap = true;
+            for ch in text.chars() {
+                if ch.is_alphabetic() {
+                    if cap {
+                        out.extend(ch.to_uppercase());
+                    } else {
+                        out.extend(ch.to_lowercase());
+                    }
+                    cap = false;
+                } else {
+                    out.push(ch);
+                    cap = true;
+                }
+            }
+            return Ok(CellValue::Text(out));
+        }
+        "VALUE" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let v = vals.first().unwrap_or(&CellValue::None);
+            return match v {
+                CellValue::Number(n) => Ok(CellValue::Number(*n)),
+                CellValue::Bool(b) => Ok(CellValue::Number(if *b { 1.0 } else { 0.0 })),
+                CellValue::Error(e) => Ok(CellValue::Error(e.clone())),
+                _ => {
+                    let s = as_display(v).trim().replace(',', "");
+                    if let Some(pct) = s.strip_suffix('%') {
+                        pct.trim()
+                            .parse::<f64>()
+                            .map(|n| CellValue::Number(n / 100.0))
+                            .map_err(|_| "cannot parse".to_string())
+                            .or_else(|_| Ok(error_value("#VALUE!")))
+                    } else {
+                        s.parse::<f64>()
+                            .map(CellValue::Number)
+                            .map_err(|_| "cannot parse".to_string())
+                            .or_else(|_| Ok(error_value("#VALUE!")))
+                    }
+                }
+            };
+        }
         _ => {}
     }
 
@@ -1623,6 +1972,59 @@ fn matches_criteria(val: &CellValue, crit: &CellValue) -> bool {
     }
 }
 
+fn call_hlookup(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 {
+        return Err("HLOOKUP() needs lookup_value, table_array, and row_index_num".to_string());
+    }
+    let lookup = eval(&arguments[0], sheet, source)?;
+    let (table, cols, rows) = resolve_range(&arguments[1], sheet, source)?;
+    let row_index = to_number(&eval(&arguments[2], sheet, source)?)? as usize;
+    let exact = if arguments.len() >= 4 {
+        !matches!(to_bool(&eval(&arguments[3], sheet, source)?)?, Some(true))
+    } else {
+        false
+    };
+    if row_index == 0 || row_index > rows {
+        return Ok(error_value("#REF!"));
+    }
+    if exact {
+        for c in 0..cols {
+            if values_equal(&table[c], &lookup) {
+                return Ok(table
+                    .get((row_index - 1) * cols + c)
+                    .cloned()
+                    .unwrap_or(CellValue::None));
+            }
+        }
+        return Ok(error_value("#N/A"));
+    }
+    // Approximate match assumes sorted first row; return last value <= lookup.
+    let mut best_col: Option<usize> = None;
+    for (c, cell) in table.iter().enumerate().take(cols) {
+        let ord = match (cell, &lookup) {
+            (CellValue::Number(a), CellValue::Number(b)) => a.total_cmp(b),
+            (CellValue::Bool(a), CellValue::Bool(b)) => a.cmp(b),
+            _ => as_display(cell)
+                .to_lowercase()
+                .cmp(&as_display(&lookup).to_lowercase()),
+        };
+        if ord != std::cmp::Ordering::Greater {
+            best_col = Some(c);
+        }
+    }
+    match best_col {
+        Some(c) => Ok(table
+            .get((row_index - 1) * cols + c)
+            .cloned()
+            .unwrap_or(CellValue::None)),
+        None => Ok(error_value("#N/A")),
+    }
+}
+
 fn call_sumif(
     arguments: &[Node],
     sheet: &str,
@@ -2066,7 +2468,7 @@ mod tests {
                 "{name} is listed but the dispatcher refuses it"
             );
         }
-        assert_eq!(SUPPORTED_FUNCTIONS.len(), 44, "the list grew or shrank");
+        assert_eq!(SUPPORTED_FUNCTIONS.len(), 68, "the list grew or shrank");
     }
 
     #[test]

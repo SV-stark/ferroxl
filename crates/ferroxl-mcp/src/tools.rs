@@ -78,13 +78,43 @@ fn build_catalogue() -> Vec<ToolSpec> {
             name: "read_cells",
             description: "Read a rectangular range of cells. Returns each cell's coordinate, \
                           value, data type and number format. Use an A1 range such as \
-                          \"A1:D20\"; omit `range` to read the sheet's used range.",
+                          \"A1:D20\"; omit `range` to read the sheet's used range. Optionally \
+                          pass `filter` to keep only matching rows plus the header row.",
             input_schema: object(
                 &[
                     ("path", string("Path to the workbook.")),
                     ("sheet", string("Sheet name. Defaults to the first sheet.")),
                     ("range", string("A1 range, for example \"B2:F40\". Defaults to the used range.")),
                     ("include_empty", boolean("Include cells with no value. Defaults to true.")),
+                    (
+                        "filter",
+                        object(
+                            &[
+                                ("column", string("Header name or column letter to filter on.")),
+                                (
+                                    "op",
+                                    enum_of(
+                                        &[
+                                            "eq",
+                                            "neq",
+                                            "gt",
+                                            "gte",
+                                            "lt",
+                                            "lte",
+                                            "contains",
+                                            "startswith",
+                                            "endswith",
+                                            "is_empty",
+                                            "not_empty",
+                                        ],
+                                        "Comparison operator. Defaults to \"eq\".",
+                                    ),
+                                ),
+                                ("value", value("Comparison value (ignored for is_empty/not_empty).")),
+                            ],
+                            &["column"],
+                        ),
+                    ),
                 ],
                 &["path"],
             ),
@@ -809,6 +839,136 @@ fn build_catalogue() -> Vec<ToolSpec> {
                     ("author", string("Who is annotating. Defaults to \"ferroxl-mcp\".")),
                 ],
                 &["path", "cell", "text"],
+            ),
+        },
+        // -- Sessions & batch editing ---------------------------------------------------
+        ToolSpec {
+            name: "open_session",
+            description: "Open a workbook into the in-memory session cache so subsequent reads \
+                          and edits avoid re-parsing and re-writing the zip archive on every call.",
+            input_schema: object(
+                &[("path", string("Path to the workbook."))],
+                &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "save_session",
+            description: "Flush an open session workbook to disk. Set `close: true` to also \
+                          release it from memory.",
+            input_schema: object(
+                &[
+                    ("path", string("Path to the workbook.")),
+                    ("close", boolean("Also close the session after saving. Defaults to false.")),
+                ],
+                &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "close_session",
+            description: "Close an open session workbook without writing to disk. Refuses if \
+                          there are unsaved changes unless `discard: true` is passed.",
+            input_schema: object(
+                &[
+                    ("path", string("Path to the workbook.")),
+                    ("discard", boolean("Discard unsaved changes. Defaults to false.")),
+                ],
+                &["path"],
+            ),
+        },
+        ToolSpec {
+            name: "list_sessions",
+            description: "List all workbooks currently held in the in-memory session cache and \
+                          whether each has unsaved changes.",
+            input_schema: object(
+                &[(
+                    "dirty_only",
+                    boolean("When true, only return sessions with unsaved changes."),
+                )],
+                &[],
+            ),
+        },
+        // -- Sorting --------------------------------------------------------------------
+        ToolSpec {
+            name: "sort_range",
+            description: "Sort rows in a rectangular range in place by a column header, column \
+                          letter, or 1-based column offset, preserving cell values and styles. \
+                          Empty cells always sort last.",
+            input_schema: object(
+                &[
+                    ("path", string("Path to the workbook.")),
+                    ("sheet", string("Sheet name. Defaults to the first sheet.")),
+                    ("range", string("A1 range to sort. Defaults to the sheet's used range.")),
+                    ("by", string("Column header name, column letter (e.g. \"B\"), or 1-based offset within the range.")),
+                    ("descending", boolean("Sort descending instead of ascending. Defaults to false.")),
+                    ("has_header", boolean("Treat the first row of the range as a fixed header. Defaults to true.")),
+                    ("case_sensitive", boolean("Case-sensitive text sort. Defaults to false.")),
+                ],
+                &["path", "by"],
+            ),
+        },
+    ]
+}
+
+/// Logical group name for a tool, used by compact/grouped tool discovery.
+pub fn group_of(name: &str) -> &'static str {
+    match name {
+        "open_session" | "save_session" | "close_session" | "list_sessions" => "session",
+        "create_workbook" | "add_sheet" | "remove_sheet" | "rename_sheet" | "merge_cells"
+        | "unmerge_cells" | "freeze_panes" | "set_auto_filter" | "add_named_range" => "structure",
+        "set_cell" | "write_cells" | "write_range" | "append_row" | "clear_cells"
+        | "sort_range" => "values",
+        "set_column_width" | "autofit_columns" | "set_row_height" | "set_header_footer"
+        | "add_hyperlink" => "layout",
+        "style_cells"
+        | "set_number_format"
+        | "add_data_validation"
+        | "add_conditional_format"
+        | "add_data_bar"
+        | "add_icon_set"
+        | "set_gradient_fill" => "format",
+        "add_chart" | "add_image" | "add_comment" => "media",
+        _ => "inspect",
+    }
+}
+
+/// Compact meta-tool catalogue advertised when `--compact` / `FERROXL_COMPACT=1` is enabled.
+///
+/// Reduces upfront `tools/list` context usage from ~57 full schemas to 3 small meta-tools.
+pub fn compact_catalogue() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "list_tool_groups",
+            description: "List ferroxl tool groups and their tool names with short summaries. \
+                          Use this first in compact mode to discover available tools.",
+            input_schema: object(
+                &[(
+                    "group",
+                    string("Optional group filter: session, inspect, structure, values, layout, format, media."),
+                )],
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "describe_tool",
+            description: "Return the full JSON Schema definition for a named tool (or list of \
+                          tool names) from the ferroxl catalogue.",
+            input_schema: object(
+                &[
+                    ("name", string("Single tool name to inspect.")),
+                    ("names", strings("Multiple tool names to inspect.")),
+                ],
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "call_tool",
+            description: "Invoke any ferroxl tool by name with its JSON arguments object.",
+            input_schema: object(
+                &[
+                    ("name", string("Exact tool name from list_tool_groups.")),
+                    ("arguments", map_object("JSON arguments matching the tool's schema.")),
+                ],
+                &["name"],
             ),
         },
     ]

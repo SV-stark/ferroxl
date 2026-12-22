@@ -560,61 +560,154 @@ impl Workbook {
             })
             .collect();
 
-        let mut pending: Vec<(usize, String, String, String)> = Vec::new();
+        // Collect all formula cells and index them by (sheet_idx, coordinate).
+        let mut formula_nodes: Vec<(usize, String, String, String)> = Vec::new();
+        let mut node_id: BTreeMap<(usize, String), usize> = BTreeMap::new();
         for (sheet_idx, sheet) in self.worksheets.iter().enumerate() {
             let title = sheet.title.clone();
             for cell in sheet.cells() {
                 if let CellValue::Formula(text) = cell.internal_value() {
-                    pending.push((sheet_idx, title.clone(), cell.coordinate(), text.clone()));
+                    let coord = cell.coordinate();
+                    let id = formula_nodes.len();
+                    node_id.insert((sheet_idx, coord.clone()), id);
+                    formula_nodes.push((sheet_idx, title.clone(), coord, text.clone()));
                 }
             }
         }
 
-        let mut computed_per_sheet: BTreeMap<String, BTreeMap<String, CellValue>> = BTreeMap::new();
-        let mut max_passes = 50;
-        while max_passes > 0 && !pending.is_empty() {
-            max_passes -= 1;
-            let mut still_pending = Vec::new();
-            let mut progress = false;
+        // Build dependency edges (precedent_id -> dependent_id) using Kahn's algorithm.
+        let count = formula_nodes.len();
+        let mut in_degree: Vec<usize> = vec![0; count];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); count];
 
-            for (sheet_idx, title, coordinate, formula) in pending {
-                let source = Snapshot {
-                    values: &snapshot,
-                    titles: &index,
-                };
-                match crate::formula::eval::evaluate(&formula, &title, &source) {
-                    Ok(value) => {
-                        self.worksheets[sheet_idx].set_cached_value(&coordinate, value.clone());
-                        snapshot[sheet_idx].insert(coordinate.clone(), value.clone());
-                        computed_per_sheet
-                            .entry(title)
-                            .or_default()
-                            .insert(coordinate, value);
-                        progress = true;
-                    }
-                    Err(reason) => {
-                        still_pending.push((sheet_idx, title, coordinate, formula, reason));
+        for (id, (sheet_idx, _title, _coord, formula)) in formula_nodes.iter().enumerate() {
+            let refs = crate::worksheet::dependency::parse_references(formula);
+            let mut seen_precedents = std::collections::BTreeSet::new();
+
+            // Same-sheet references.
+            for prec_coord in refs.cells {
+                if let Some(&prec_id) = node_id.get(&(*sheet_idx, prec_coord)) {
+                    if prec_id != id && seen_precedents.insert(prec_id) {
+                        dependents[prec_id].push(id);
+                        in_degree[id] += 1;
+                    } else if prec_id == id {
+                        // Self-reference is a cycle.
+                        in_degree[id] += 1;
                     }
                 }
             }
 
-            if !progress {
-                for (sheet_idx, title, coordinate, formula, reason) in still_pending {
-                    self.worksheets[sheet_idx].clear_cached_value(&coordinate);
+            // Cross-sheet references (single cells or finite ranges).
+            for (target_sheet, range_text) in refs.cross_sheet {
+                if let Some(&target_idx) = index.get(&target_sheet) {
+                    let cleaned = range_text.replace('$', "");
+                    if let Some((start_s, end_s)) = cleaned.split_once(':') {
+                        if let (Ok((sc_l, sr)), Ok((ec_l, er))) = (
+                            crate::cell::utils::coordinate_from_string(start_s),
+                            crate::cell::utils::coordinate_from_string(end_s),
+                        ) {
+                            if let (Ok(sc), Ok(ec)) = (
+                                crate::cell::utils::column_index_from_string(&sc_l),
+                                crate::cell::utils::column_index_from_string(&ec_l),
+                            ) {
+                                let (c1, c2) = (sc.min(ec), sc.max(ec));
+                                let (r1, r2) = (sr.min(er), sr.max(er));
+                                // Scan known formula nodes on target sheet to avoid expanding huge ranges.
+                                for (&(s_idx, ref c_key), &prec_id) in &node_id {
+                                    if s_idx != target_idx {
+                                        continue;
+                                    }
+                                    if let Ok((col_l, row)) =
+                                        crate::cell::utils::coordinate_from_string(c_key)
+                                    {
+                                        if let Ok(col) =
+                                            crate::cell::utils::column_index_from_string(&col_l)
+                                        {
+                                            if col >= c1
+                                                && col <= c2
+                                                && row >= r1
+                                                && row <= r2
+                                                && seen_precedents.insert(prec_id)
+                                            {
+                                                if prec_id == id {
+                                                    in_degree[id] += 1;
+                                                } else {
+                                                    dependents[prec_id].push(id);
+                                                    in_degree[id] += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(&prec_id) = node_id.get(&(target_idx, cleaned)) {
+                        if prec_id == id {
+                            in_degree[id] += 1;
+                        } else if seen_precedents.insert(prec_id) {
+                            dependents[prec_id].push(id);
+                            in_degree[id] += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Kahn's topological evaluation queue.
+        let mut queue: std::collections::VecDeque<usize> = in_degree
+            .iter()
+            .enumerate()
+            .filter_map(|(id, &deg)| if deg == 0 { Some(id) } else { None })
+            .collect();
+        let mut visited: Vec<bool> = vec![false; count];
+        let mut computed_per_sheet: BTreeMap<String, BTreeMap<String, CellValue>> = BTreeMap::new();
+
+        while let Some(id) = queue.pop_front() {
+            visited[id] = true;
+            let (sheet_idx, ref title, ref coordinate, ref formula) = formula_nodes[id];
+            let source = Snapshot {
+                values: &snapshot,
+                titles: &index,
+            };
+            match crate::formula::eval::evaluate(formula, title, &source) {
+                Ok(value) => {
+                    self.worksheets[sheet_idx].set_cached_value(coordinate, value.clone());
+                    snapshot[sheet_idx].insert(coordinate.clone(), value.clone());
+                    computed_per_sheet
+                        .entry(title.clone())
+                        .or_default()
+                        .insert(coordinate.clone(), value);
+                }
+                Err(reason) => {
+                    self.worksheets[sheet_idx].clear_cached_value(coordinate);
                     report.unresolved.push(Unresolved {
-                        sheet: title,
-                        coordinate,
-                        formula,
+                        sheet: title.clone(),
+                        coordinate: coordinate.clone(),
+                        formula: formula.clone(),
                         reason,
                     });
                 }
-                break;
             }
+            for &dep_id in &dependents[id] {
+                in_degree[dep_id] = in_degree[dep_id].saturating_sub(1);
+                if in_degree[dep_id] == 0 {
+                    queue.push_back(dep_id);
+                }
+            }
+        }
 
-            pending = still_pending
-                .into_iter()
-                .map(|(idx, t, c, f, _)| (idx, t, c, f))
-                .collect();
+        // Any node never dequeued is part of or blocked by a circular reference.
+        for (id, was_visited) in visited.into_iter().enumerate() {
+            if !was_visited {
+                let (sheet_idx, ref title, ref coordinate, ref formula) = formula_nodes[id];
+                self.worksheets[sheet_idx].clear_cached_value(coordinate);
+                report.unresolved.push(Unresolved {
+                    sheet: title.clone(),
+                    coordinate: coordinate.clone(),
+                    formula: formula.clone(),
+                    reason: "circular reference".to_string(),
+                });
+            }
         }
 
         report.computed = computed_per_sheet;

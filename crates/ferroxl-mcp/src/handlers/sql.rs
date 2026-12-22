@@ -3,9 +3,9 @@
 //! Evaluates SELECT ... FROM ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT queries
 //! directly over spreadsheet rows without external database dependencies.
 
-use std::collections::BTreeMap;
 use ferroxl::CellValue;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 use super::{err, open, sheet_index, Handled};
 use crate::tools::Args;
@@ -22,12 +22,13 @@ pub fn sql_query(workspace: &Workspace, args: &Args) -> Handled {
     let workbook = open(workspace, args)?;
 
     // Determine target sheet and range
-    let (target_sheet_name, target_range_str) = match (&parsed_query.from_sheet, &parsed_query.from_range) {
-        (Some(s), Some(r)) => (Some(s.clone()), Some(r.clone())),
-        (Some(s), None) => (Some(s.clone()), args.opt_str("range")),
-        (None, Some(r)) => (args.opt_str("sheet"), Some(r.clone())),
-        (None, None) => (args.opt_str("sheet"), args.opt_str("range")),
-    };
+    let (target_sheet_name, target_range_str) =
+        match (&parsed_query.from_sheet, &parsed_query.from_range) {
+            (Some(s), Some(r)) => (Some(s.clone()), Some(r.clone())),
+            (Some(s), None) => (Some(s.clone()), args.opt_str("range")),
+            (None, Some(r)) => (args.opt_str("sheet"), Some(r.clone())),
+            (None, None) => (args.opt_str("sheet"), args.opt_str("range")),
+        };
 
     let sheet_idx = match target_sheet_name {
         Some(ref name) => workbook
@@ -55,7 +56,8 @@ pub fn sql_query(workspace: &Workspace, args: &Args) -> Handled {
     }
 
     let start_cell = range.split(':').next().unwrap_or("A1");
-    let (start_col_letter, _start_row) = ferroxl::coordinate_from_string(start_cell).map_err(err)?;
+    let (start_col_letter, _start_row) =
+        ferroxl::coordinate_from_string(start_cell).map_err(err)?;
     let start_col = ferroxl::column_index_from_string(&start_col_letter).map_err(err)?;
 
     // Headers from first row
@@ -121,7 +123,10 @@ pub struct Query {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectItem {
     Star,
-    Column { name: String, alias: Option<String> },
+    Column {
+        name: String,
+        alias: Option<String>,
+    },
     Aggregate {
         func: AggFunc,
         arg: Option<String>,
@@ -187,19 +192,32 @@ impl SqlValue {
             CellValue::Bool(b) => SqlValue::Bool(*b),
             CellValue::Text(s) => {
                 let trimmed = s.trim();
-                let clean = trimmed.replace(',', "");
-                if let Ok(n) = clean.parse::<f64>() {
-                    SqlValue::Number(n)
-                } else {
-                    SqlValue::Text(s.clone())
+                // Preserve identifier-like strings with leading zeros (e.g. "01234", "007")
+                // as text so zip codes, account numbers, and invoice codes are not corrupted.
+                let unsigned = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+                let has_leading_zero = unsigned.len() > 1
+                    && unsigned.starts_with('0')
+                    && unsigned.as_bytes()[1].is_ascii_digit();
+                if !has_leading_zero && !trimmed.is_empty() {
+                    let clean = trimmed.replace(',', "");
+                    if let Ok(n) = clean.parse::<f64>() {
+                        return SqlValue::Number(n);
+                    }
                 }
+                SqlValue::Text(s.clone())
             }
             CellValue::Date(d) => SqlValue::Text(d.to_string()),
             CellValue::DateTime(dt) => SqlValue::Text(dt.to_string()),
             CellValue::Time(t) => SqlValue::Text(t.to_string()),
-            CellValue::Duration(dur) => SqlValue::Text(format!("{:?}", dur)),
+            CellValue::Duration(dur) => SqlValue::Text(dur.to_string()),
             CellValue::Formula(f) => SqlValue::Text(f.clone()),
-            CellValue::Error(e) => SqlValue::Text(format!("#{}", e)),
+            CellValue::Error(e) => {
+                if e.starts_with('#') {
+                    SqlValue::Text(e.clone())
+                } else {
+                    SqlValue::Text(format!("#{e}"))
+                }
+            }
         }
     }
 
@@ -319,7 +337,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
         }
 
         // Numbers
-        if ch.is_ascii_digit() || (ch == '-' && idx + 1 < chars.len() && chars[idx + 1].is_ascii_digit()) {
+        if ch.is_ascii_digit()
+            || (ch == '-' && idx + 1 < chars.len() && chars[idx + 1].is_ascii_digit())
+        {
             let mut s = String::new();
             s.push(ch);
             idx += 1;
@@ -374,7 +394,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
         if ch.is_alphabetic() || ch == '_' || ch > '\x7F' {
             let mut s = String::new();
             while idx < chars.len()
-                && (chars[idx].is_alphanumeric() || chars[idx] == '_' || chars[idx] == '.' || chars[idx] > '\x7F')
+                && (chars[idx].is_alphanumeric()
+                    || chars[idx] == '_'
+                    || chars[idx] == '.'
+                    || chars[idx] > '\x7F')
             {
                 s.push(chars[idx]);
                 idx += 1;
@@ -382,9 +405,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
 
             let upper = s.to_uppercase();
             match upper.as_str() {
-                "SELECT" | "FROM" | "WHERE" | "GROUP" | "BY" | "HAVING" | "ORDER" | "ASC" | "DESC"
-                | "LIMIT" | "OFFSET" | "AND" | "OR" | "NOT" | "LIKE" | "ILIKE" | "IN" | "IS"
-                | "NULL" | "AS" | "TRUE" | "FALSE" | "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" => {
+                "SELECT" | "FROM" | "WHERE" | "GROUP" | "BY" | "HAVING" | "ORDER" | "ASC"
+                | "DESC" | "LIMIT" | "OFFSET" | "AND" | "OR" | "NOT" | "LIKE" | "ILIKE" | "IN"
+                | "IS" | "NULL" | "AS" | "TRUE" | "FALSE" | "COUNT" | "SUM" | "AVG" | "MIN"
+                | "MAX" => {
                     tokens.push(Token::Keyword(upper));
                 }
                 _ => {
@@ -462,7 +486,12 @@ impl Parser {
                         from_sheet = Some(s);
                     }
                 }
-                other => return Err(format!("expected table or sheet name after FROM, got {:?}", other)),
+                other => {
+                    return Err(format!(
+                        "expected table or sheet name after FROM, got {:?}",
+                        other
+                    ))
+                }
             }
         }
 
@@ -481,7 +510,9 @@ impl Parser {
                     Some(Token::Ident(col)) | Some(Token::Keyword(col)) => {
                         group_by.push(col);
                     }
-                    other => return Err(format!("expected column name in GROUP BY, got {:?}", other)),
+                    other => {
+                        return Err(format!("expected column name in GROUP BY, got {:?}", other))
+                    }
                 }
                 if let Some(Token::Comma) = self.peek() {
                     self.next();
@@ -504,7 +535,9 @@ impl Parser {
             loop {
                 let col = match self.next() {
                     Some(Token::Ident(c)) | Some(Token::Keyword(c)) => c,
-                    other => return Err(format!("expected column name in ORDER BY, got {:?}", other)),
+                    other => {
+                        return Err(format!("expected column name in ORDER BY, got {:?}", other))
+                    }
                 };
                 let mut is_asc = true;
                 if self.check_keyword("DESC") {
@@ -581,10 +614,15 @@ impl Parser {
 
     fn parse_select_item(&mut self) -> Result<SelectItem, String> {
         match self.next() {
-            Some(Token::Keyword(k)) if matches!(k.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") => {
+            Some(Token::Keyword(k))
+                if matches!(k.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") =>
+            {
                 let func_name = k;
                 if self.next() != Some(Token::OpenParen) {
-                    return Err(format!("expected '(' after aggregate function {}", func_name));
+                    return Err(format!(
+                        "expected '(' after aggregate function {}",
+                        func_name
+                    ));
                 }
 
                 let (func, arg) = match func_name.as_str() {
@@ -595,7 +633,12 @@ impl Parser {
                         } else {
                             let arg = match self.next() {
                                 Some(Token::Ident(s)) | Some(Token::Keyword(s)) => s,
-                                other => return Err(format!("expected column in COUNT, got {:?}", other)),
+                                other => {
+                                    return Err(format!(
+                                        "expected column in COUNT, got {:?}",
+                                        other
+                                    ))
+                                }
                             };
                             (AggFunc::Count, Some(arg))
                         }
@@ -603,28 +646,36 @@ impl Parser {
                     "SUM" => {
                         let arg = match self.next() {
                             Some(Token::Ident(s)) | Some(Token::Keyword(s)) => s,
-                            other => return Err(format!("expected column in SUM, got {:?}", other)),
+                            other => {
+                                return Err(format!("expected column in SUM, got {:?}", other))
+                            }
                         };
                         (AggFunc::Sum, Some(arg))
                     }
                     "AVG" => {
                         let arg = match self.next() {
                             Some(Token::Ident(s)) | Some(Token::Keyword(s)) => s,
-                            other => return Err(format!("expected column in AVG, got {:?}", other)),
+                            other => {
+                                return Err(format!("expected column in AVG, got {:?}", other))
+                            }
                         };
                         (AggFunc::Avg, Some(arg))
                     }
                     "MIN" => {
                         let arg = match self.next() {
                             Some(Token::Ident(s)) | Some(Token::Keyword(s)) => s,
-                            other => return Err(format!("expected column in MIN, got {:?}", other)),
+                            other => {
+                                return Err(format!("expected column in MIN, got {:?}", other))
+                            }
                         };
                         (AggFunc::Min, Some(arg))
                     }
                     "MAX" => {
                         let arg = match self.next() {
                             Some(Token::Ident(s)) | Some(Token::Keyword(s)) => s,
-                            other => return Err(format!("expected column in MAX, got {:?}", other)),
+                            other => {
+                                return Err(format!("expected column in MAX, got {:?}", other))
+                            }
                         };
                         (AggFunc::Max, Some(arg))
                     }
@@ -667,7 +718,10 @@ impl Parser {
                 }
                 Ok(SelectItem::Column { name: col, alias })
             }
-            other => Err(format!("expected column name or function in SELECT, got {:?}", other)),
+            other => Err(format!(
+                "expected column name or function in SELECT, got {:?}",
+                other
+            )),
         }
     }
 
@@ -766,7 +820,11 @@ impl Parser {
             let right = self.parse_primary()?;
             return Ok(Expr::Binary {
                 left: Box::new(left),
-                op: if is_ilike { BinaryOp::ILike } else { BinaryOp::Like },
+                op: if is_ilike {
+                    BinaryOp::ILike
+                } else {
+                    BinaryOp::Like
+                },
                 right: Box::new(right),
             });
         }
@@ -836,7 +894,11 @@ fn resolve_col_index(col_map: &BTreeMap<String, usize>, name: &str) -> Result<us
     Err(format!("column {:?} not found in sheet headers", name))
 }
 
-fn eval_expr(expr: &Expr, row: &[CellValue], col_map: &BTreeMap<String, usize>) -> Result<SqlValue, String> {
+fn eval_expr(
+    expr: &Expr,
+    row: &[CellValue],
+    col_map: &BTreeMap<String, usize>,
+) -> Result<SqlValue, String> {
     match expr {
         Expr::Column(col) => {
             let idx = resolve_col_index(col_map, col)?;
@@ -847,13 +909,15 @@ fn eval_expr(expr: &Expr, row: &[CellValue], col_map: &BTreeMap<String, usize>) 
         Expr::IsNull(col) => {
             let idx = resolve_col_index(col_map, col)?;
             let cell = row.get(idx).unwrap_or(&CellValue::None);
-            let is_null = matches!(cell, CellValue::None) || values::to_display(cell).trim().is_empty();
+            let is_null =
+                matches!(cell, CellValue::None) || values::to_display(cell).trim().is_empty();
             Ok(SqlValue::Bool(is_null))
         }
         Expr::IsNotNull(col) => {
             let idx = resolve_col_index(col_map, col)?;
             let cell = row.get(idx).unwrap_or(&CellValue::None);
-            let is_null = matches!(cell, CellValue::None) || values::to_display(cell).trim().is_empty();
+            let is_null =
+                matches!(cell, CellValue::None) || values::to_display(cell).trim().is_empty();
             Ok(SqlValue::Bool(!is_null))
         }
         Expr::InList { col, list } => {
@@ -947,23 +1011,113 @@ fn compare_values(left: &SqlValue, op: BinaryOp, right: &SqlValue) -> bool {
     }
 }
 
+/// Typed, collision-free key for `GROUP BY`.
+#[derive(Debug, Clone)]
+struct GroupKey(Vec<GroupKeyValue>);
+
+#[derive(Debug, Clone)]
+enum GroupKeyValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+}
+
+impl GroupKeyValue {
+    fn from_sql(value: &SqlValue) -> Self {
+        match value {
+            SqlValue::Null => Self::Null,
+            SqlValue::Bool(b) => Self::Bool(*b),
+            // Normalize -0.0 to 0.0 so they share a group.
+            SqlValue::Number(n) => Self::Number(if *n == 0.0 { 0.0 } else { *n }),
+            SqlValue::Text(s) => Self::Text(s.clone()),
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Null => 0,
+            Self::Bool(_) => 1,
+            Self::Number(_) => 2,
+            Self::Text(_) => 3,
+        }
+    }
+}
+
+impl PartialEq for GroupKeyValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for GroupKeyValue {}
+
+impl PartialOrd for GroupKeyValue {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for GroupKeyValue {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Null, Self::Null) => std::cmp::Ordering::Equal,
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+}
+
+impl PartialEq for GroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for GroupKey {}
+
+impl PartialOrd for GroupKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for GroupKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+/// Match SQL `LIKE` patterns supporting `%` (any sequence) and `_` (any single char).
 fn like_match(pattern: &str, text: &str) -> bool {
-    if pattern == "%" {
-        return true;
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '%' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
     }
-    if pattern.starts_with('%') && pattern.ends_with('%') && pattern.len() >= 2 {
-        let sub = &pattern[1..pattern.len() - 1];
-        return text.contains(sub);
+    while pi < p.len() && p[pi] == '%' {
+        pi += 1;
     }
-    if pattern.starts_with('%') {
-        let sub = &pattern[1..];
-        return text.ends_with(sub);
-    }
-    if pattern.ends_with('%') {
-        let sub = &pattern[..pattern.len() - 1];
-        return text.starts_with(sub);
-    }
-    pattern == text
+    pi == p.len()
 }
 
 fn execute_sql(
@@ -972,29 +1126,32 @@ fn execute_sql(
     col_map: &BTreeMap<String, usize>,
     data_rows: &[Vec<CellValue>],
 ) -> Result<(Vec<String>, Vec<Vec<Value>>), String> {
-    // 1. Filter rows with WHERE
-    let mut filtered_rows = Vec::new();
+    // 1. Filter rows with WHERE (borrow rows instead of cloning)
+    let mut filtered_rows: Vec<&Vec<CellValue>> = Vec::new();
     for row in data_rows {
         if let Some(ref where_expr) = query.where_clause {
             let res = eval_expr(where_expr, row, col_map)?;
             if matches!(res, SqlValue::Bool(true)) {
-                filtered_rows.push(row.clone());
+                filtered_rows.push(row);
             }
         } else {
-            filtered_rows.push(row.clone());
+            filtered_rows.push(row);
         }
     }
 
-    let has_aggregates = query.select.iter().any(|item| matches!(item, SelectItem::Aggregate { .. }));
+    let has_aggregates = query
+        .select
+        .iter()
+        .any(|item| matches!(item, SelectItem::Aggregate { .. }));
     let is_grouped = !query.group_by.is_empty() || has_aggregates;
 
     let (out_columns, mut out_rows) = if is_grouped {
         // Grouping & Aggregates
-        let mut groups: BTreeMap<String, (Vec<SqlValue>, Vec<Vec<CellValue>>)> = BTreeMap::new();
+        let mut groups: BTreeMap<GroupKey, (Vec<SqlValue>, Vec<&Vec<CellValue>>)> = BTreeMap::new();
 
         if query.group_by.is_empty() {
             // Whole dataset is 1 group
-            groups.insert("ALL".into(), (vec![], filtered_rows));
+            groups.insert(GroupKey(Vec::new()), (vec![], filtered_rows));
         } else {
             let group_indices: Result<Vec<usize>, String> = query
                 .group_by
@@ -1011,8 +1168,12 @@ fn execute_sql(
                         SqlValue::from_cell(cell)
                     })
                     .collect();
-                let key_str = key_vals.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(" | ");
-                groups.entry(key_str).or_insert_with(|| (key_vals, Vec::new())).1.push(row);
+                let key = GroupKey(key_vals.iter().map(GroupKeyValue::from_sql).collect());
+                groups
+                    .entry(key)
+                    .or_insert_with(|| (key_vals, Vec::new()))
+                    .1
+                    .push(row);
             }
         }
 
@@ -1091,7 +1252,9 @@ fn execute_sql(
                                     Some(idx) => rows_in_group
                                         .iter()
                                         .filter(|r| {
-                                            r.get(idx).map(|c| !matches!(c, CellValue::None)).unwrap_or(false)
+                                            r.get(idx)
+                                                .map(|c| !matches!(c, CellValue::None))
+                                                .unwrap_or(false)
                                         })
                                         .count(),
                                     None => rows_in_group.len(),
@@ -1135,7 +1298,13 @@ fn execute_sql(
                                         if let Some(c) = r.get(idx) {
                                             if let Some(n) = SqlValue::from_cell(c).as_f64() {
                                                 min = Some(match min {
-                                                    Some(cur) => if n < cur { n } else { cur },
+                                                    Some(cur) => {
+                                                        if n < cur {
+                                                            n
+                                                        } else {
+                                                            cur
+                                                        }
+                                                    }
                                                     None => n,
                                                 });
                                             }
@@ -1154,7 +1323,13 @@ fn execute_sql(
                                         if let Some(c) = r.get(idx) {
                                             if let Some(n) = SqlValue::from_cell(c).as_f64() {
                                                 max = Some(match max {
-                                                    Some(cur) => if n > cur { n } else { cur },
+                                                    Some(cur) => {
+                                                        if n > cur {
+                                                            n
+                                                        } else {
+                                                            cur
+                                                        }
+                                                    }
                                                     None => n,
                                                 });
                                             }
@@ -1240,7 +1415,9 @@ fn execute_sql(
                 let v2 = r2.get(idx).unwrap_or(&Value::Null);
 
                 let cmp = match (v1.as_f64(), v2.as_f64()) {
-                    (Some(n1), Some(n2)) => n1.partial_cmp(&n2).unwrap_or(std::cmp::Ordering::Equal),
+                    (Some(n1), Some(n2)) => {
+                        n1.partial_cmp(&n2).unwrap_or(std::cmp::Ordering::Equal)
+                    }
                     _ => v1.to_string().cmp(&v2.to_string()),
                 };
 
@@ -1317,13 +1494,15 @@ mod tests {
         s.set("A1", ferroxl::CellValue::text("Narration")).unwrap();
         s.set("B1", ferroxl::CellValue::text("Withdrawal")).unwrap();
 
-        s.set("A2", ferroxl::CellValue::text("POONAM KAINTHLA")).unwrap();
+        s.set("A2", ferroxl::CellValue::text("POONAM KAINTHLA"))
+            .unwrap();
         s.set("B2", ferroxl::CellValue::Number(8000.0)).unwrap();
 
         s.set("A3", ferroxl::CellValue::text("SELF")).unwrap();
         s.set("B3", ferroxl::CellValue::Number(40000.0)).unwrap();
 
-        s.set("A4", ferroxl::CellValue::text("POONAM KAINTHLA")).unwrap();
+        s.set("A4", ferroxl::CellValue::text("POONAM KAINTHLA"))
+            .unwrap();
         s.set("B4", ferroxl::CellValue::Number(8000.0)).unwrap();
 
         workspace.save(wb, "bank.xlsx").unwrap();
@@ -1338,5 +1517,73 @@ mod tests {
         assert_eq!(payload["rows"][0][0], json!("POONAM KAINTHLA"));
         assert_eq!(payload["rows"][0][1], json!(16000.0));
         assert_eq!(payload["rows"][0][2], json!(2));
+    }
+
+    #[test]
+    fn test_sql_group_by_no_collision_and_null_vs_empty() {
+        let headers = vec!["A".into(), "B".into(), "Amt".into()];
+        let mut col_map = BTreeMap::new();
+        col_map.insert("a".into(), 0);
+        col_map.insert("b".into(), 1);
+        col_map.insert("amt".into(), 2);
+
+        let data = vec![
+            vec![
+                CellValue::Text("x | y".into()),
+                CellValue::Text("z".into()),
+                CellValue::Number(10.0),
+            ],
+            vec![
+                CellValue::Text("x".into()),
+                CellValue::Text("y | z".into()),
+                CellValue::Number(20.0),
+            ],
+            vec![
+                CellValue::None,
+                CellValue::Text("k".into()),
+                CellValue::Number(5.0),
+            ],
+            vec![
+                CellValue::Text("".into()),
+                CellValue::Text("k".into()),
+                CellValue::Number(7.0),
+            ],
+        ];
+
+        let sql = "SELECT A, B, SUM(Amt) as Total FROM [Sheet] GROUP BY A, B";
+        let q = parse_query(sql).unwrap();
+        let (_cols, rows) = execute_sql(&q, &headers, &col_map, &data).unwrap();
+        assert_eq!(rows.len(), 4, "distinct groups must not collide");
+    }
+
+    #[test]
+    fn test_sql_like_wildcards() {
+        assert!(like_match("a%b", "axxxb"));
+        assert!(like_match("a%b", "ab"));
+        assert!(!like_match("a%b", "axxxc"));
+        assert!(like_match("a_c", "abc"));
+        assert!(!like_match("a_c", "abbc"));
+        assert!(like_match("%foo%bar%", "123foo456bar789"));
+        assert!(like_match("%%", "anything"));
+    }
+
+    #[test]
+    fn test_sql_from_cell_preserves_leading_zeros_and_error_prefix() {
+        assert_eq!(
+            SqlValue::from_cell(&CellValue::Text("01234".into())),
+            SqlValue::Text("01234".into())
+        );
+        assert_eq!(
+            SqlValue::from_cell(&CellValue::Text("1,234.50".into())),
+            SqlValue::Number(1234.5)
+        );
+        assert_eq!(
+            SqlValue::from_cell(&CellValue::Error("#REF!".into())),
+            SqlValue::Text("#REF!".into())
+        );
+        assert_eq!(
+            SqlValue::from_cell(&CellValue::Error("DIV/0!".into())),
+            SqlValue::Text("#DIV/0!".into())
+        );
     }
 }

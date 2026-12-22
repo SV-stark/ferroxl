@@ -216,7 +216,7 @@ raised when a translation would push a relative reference off the grid — Excel
 as `#REF!`, and clamping would keep the formula loadable while quietly meaning something else.
 
 `formula::eval` has no upstream counterpart: openpyxl has no formula engine at all. It is
-the tokenizer and recursive-descent parser behind `Workbook::recalculate`, covering 31
+the tokenizer and recursive-descent parser behind `Workbook::recalculate`, covering 68
 functions — see [Resolved](#resolved).
 
 A formula is stored with its function names verbatim, which is right for every function the

@@ -268,6 +268,14 @@ fn load_from_bytes(bytes: &[u8], options: LoadOptions) -> Result<Workbook> {
             let table = crate::writer::table::read_table(&xml)?;
             worksheet.tables.add(table)?;
         }
+
+        // Read back embedded charts and images attached through drawing relationships.
+        crate::reader::drawings::read_drawings_for_sheet(
+            &mut archive,
+            &names,
+            &part_path,
+            &mut worksheet,
+        );
         workbook.worksheets.push(worksheet);
     }
 

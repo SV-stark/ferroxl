@@ -6,6 +6,7 @@
 
 pub mod archive;
 pub mod comments;
+pub mod drawings;
 pub mod excel;
 pub mod preserved;
 pub mod strings;

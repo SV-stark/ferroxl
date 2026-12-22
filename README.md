@@ -61,7 +61,7 @@ crates/
 
 ```toml
 [dependencies]
-ferroxl = "0.2.0"
+ferroxl = "0.3.0"
 ```
 
 Both crates are on crates.io — the [library](https://crates.io/crates/ferroxl) and the
@@ -85,17 +85,17 @@ To use a checkout from another project on the same machine, point at it:
 ferroxl = { path = "../ferroxl/crates/ferroxl" }
 ```
 
-The library has no unsafe code and six dependencies: `chrono` for date arithmetic,
+The library has no unsafe code and five dependencies: `chrono` for date arithmetic,
 `quick-xml` for XML, `regex` for the few patterns that need one, `zip` for the package
-container, `png` for reading an image's dimensions, and `thiserror` for the error enum.
-The MCP server adds only `serde`, `serde_json`, `chrono` and `thiserror`.
+container, and `thiserror` for the error enum.
+The MCP server adds only `serde_json`, `chrono` and `thiserror`.
 
 ## Quick start
 
 ```console
 $ git clone https://github.com/SV-stark/ferroxl
 $ cd ferroxl
-$ cargo test --workspace        # 762 tests
+$ cargo test --workspace        # 790 tests
 $ cargo run --example build_and_read
 wrote orders.xlsx
 sheets: ["Sheet1", "Orders"]
@@ -132,7 +132,7 @@ read and edit workbooks instead of guessing at them.
 
 ```console
 $ cargo run -p ferroxl-mcp -- --help
-ferroxl-mcp 0.1.9 — a Model Context Protocol server for Excel workbooks
+ferroxl-mcp 0.3.0 — a Model Context Protocol server for Excel workbooks
 
 USAGE:
     ferroxl-mcp [--root <directory>]
@@ -165,7 +165,7 @@ Or in a client that reads `mcpServers` from a config file:
 }
 ```
 
-The agent then gets 50 tools — `list_sheets`, `read_cells`, `read_range_markdown`, `write_cells`, `summarize_range`,
+The agent then gets 57 tools — `list_sheets`, `read_cells`, `read_range_markdown`, `write_cells`, `summarize_range`,
 `trace_precedents`, `add_chart`, `style_cells`, and so on. Two behaviours are worth knowing:
 
 - A tool that ran and failed returns `isError: true` with the message in `content`, so the
@@ -246,7 +246,7 @@ assert_eq!(workbook.active_sheet().unwrap().cached_value("A3"), Some(&CellValue:
 
 It covers the operators, aggregates, `IF`/`IFERROR`, `AND`/`OR`/`NOT`, text functions,
 lookups (`INDEX`, `MATCH`, `VLOOKUP`, `XLOOKUP`), conditional aggregates (`SUMIF`, `COUNTIF`),
-`CHOOSE`, and type inspection (`ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`) — 44 functions in all,
+`CHOOSE`, and type inspection (`ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`) — 68 functions in all,
 and `formula::supports("WEBSERVICE")` answers whether a name is handled without calling it and
 getting a wrong answer. A formula it cannot evaluate gets **no** cached value and appears in
 `Recalculation::unresolved` with the reason. `calcPr/@fullCalcOnLoad` is set, so Excel
@@ -498,7 +498,7 @@ a tool that silently drops an argument is worse than one that refuses.
 
 ```console
 $ cargo build --workspace                  # build
-$ cargo test --workspace                   # 762 tests
+$ cargo test --workspace                   # 790 tests
 $ cargo nextest run --workspace            # the same tests, in parallel; this is what CI runs
 $ cargo clippy --workspace --all-targets -- -D warnings
 $ cargo fmt --all --check
@@ -524,7 +524,7 @@ Two harnesses cover the MCP server, because its output is what an agent's work a
 becomes and openpyxl is how anyone else will read it:
 
 ```console
-$ python tools/mcp_parity.py    # drive all 50 tools, then read each file back with openpyxl
+$ python tools/mcp_parity.py    # drive all 57 tools, then read each file back with openpyxl
 $ python tools/mcp_required.py  # call each tool with only its schema's required arguments
 $ python tools/mcp_limits.py    # second calls, empty ranges, bad input, does the file still open?
 ```
@@ -576,7 +576,7 @@ Three workflows under `.github/workflows`.
 The dependency cache is shared across the matrix, so the first job to finish warms it for
 the rest.
 
-**`release.yml`** runs when a tag of the form `v0.1.9` is pushed. It builds `ferroxl-mcp`
+**`release.yml`** runs when a tag of the form `v0.3.0` is pushed. It builds `ferroxl-mcp`
 for five targets:
 
 | Target | Archive |
@@ -601,7 +601,7 @@ library by version, so publishing both at once fails in a way that reads like a 
 number is wrong rather than a race. See [docs/PUBLISHING.md](docs/PUBLISHING.md).
 
 ```console
-$ git tag v0.1.9 && git push origin v0.1.9
+$ git tag v0.3.0 && git push origin v0.3.0
 ```
 
 ## License

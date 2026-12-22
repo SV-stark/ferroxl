@@ -389,12 +389,10 @@ mod tests {
         assert!(summary.contains("2 series"), "{summary}");
         assert_eq!(payload["series"], json!(1));
 
-        // openpyxl does not read charts back, so a reloaded workbook reports none. The
-        // chart is in the file; the reader simply does not surface it, and ferroxl matches
-        // that.
+        // Charts are now read back by ferroxl's drawing reader, so describe_sheet surfaces it.
         let args = Args::new(&json!({ "path": "report.xlsx", "sheet": "Numbers" }));
         let (_, described) = super::super::inspect::describe_sheet(&workspace, &args).unwrap();
-        assert_eq!(described["charts"], json!(0));
+        assert_eq!(described["charts"], json!(1));
     }
 
     #[test]

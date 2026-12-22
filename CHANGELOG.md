@@ -5,10 +5,23 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-23
 
 ### Added
 
+- **Stateful session / batch-edit mode (`ferroxl-mcp`)**:
+  - In-memory workbook session cache (`Arc<Mutex<BTreeMap<PathBuf, SessionEntry>>>`) on `Workspace` to avoid repeated zip load/parse/save cycles during multi-step edits.
+  - Added 4 session tools: `open_session`, `save_session`, `close_session`, and `list_sessions` (with optional `dirty_only`).
+  - Added `--session` CLI flag and `FERROXL_SESSION=1` environment variable for automatic caching and flush-on-exit.
+- **Row-level sorting and filtered reads (`ferroxl-mcp`)**:
+  - Added `sort_range` tool to sort rows in place by header name, column letter, or 1-based offset, preserving cell values and styles, with `descending`, `has_header`, and `case_sensitive` options (empty cells always sort last).
+  - Added optional `filter` object (`{ column, op, value }`) to `read_cells` supporting `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `contains`, `startswith`, `endswith`, `is_empty`, and `not_empty`.
+- **Expanded formula library (44 → 68 functions)**:
+  - Added 24 functions: `CEILING`, `FLOOR`, `TRUNC`, `EXP`, `LN`, `LOG`, `LOG10`, `MEDIAN`, `SUMPRODUCT`, `MID`, `FIND`, `SEARCH`, `SUBSTITUTE`, `REPT`, `PROPER`, `VALUE`, `IFNA`, `IFS`, `SWITCH`, `HLOOKUP`, `ROWS`, `COLUMNS`, `ISNA`, and `ISLOGICAL`.
+- **Compact / grouped tool discovery (`ferroxl-mcp`)**:
+  - Added `--compact` CLI flag and `FERROXL_COMPACT=1` environment variable. Advertises 3 meta-tools (`list_tool_groups`, `describe_tool`, `call_tool`) to minimize context usage while keeping all 57 tools accessible.
+- **Chart & image read-back (`ferroxl`)**:
+  - Added `reader::drawings` wired into `reader::excel` to parse drawing relationships (`twoCellAnchor`, `oneCellAnchor`, `absoluteAnchor`), populate `worksheet.images` with bytes and dimensions, and parse chart XML (type, title, series titles, and value/category references) into `worksheet.charts`.
 - **Forensic Accounting Anomaly & Abnormal Balance Scanner (`scan_audit_anomalies`)**:
   - Scans worksheet tables or ranges for high-risk audit and forensic red flags:
     - Calculation error tags (`#REF!`, `#NAME?`, `#VALUE!`, `#DIV/0!`, `#N/A`).
@@ -18,8 +31,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     - Round-sum period-end estimation entries.
 - **In-Process SQL Query Engine over Worksheets (`sql_query`)**:
   - Executes pure in-process SQL statements (`SELECT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`) directly over worksheet ranges or tables without external database dependencies or intermediate conversions.
-  - Supports column projections, aliases, aggregate functions (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`), comparison operators (`=`, `!=`, `<`, `<=`, `>`, `>=`), pattern matching (`LIKE`), set membership (`IN`), null checks (`IS NULL`, `IS NOT NULL`), and compound boolean logic (`AND`, `OR`, `NOT`).
+  - Supports column projections, aliases, aggregate functions (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`), comparison operators (`=`, `!=`, `<`, `<=`, `>`, `>=`), pattern matching (`LIKE` with `%` and `_`), set membership (`IN`), null checks (`IS NULL`, `IS NOT NULL`), and compound boolean logic (`AND`, `OR`, `NOT`).
   - Automatically parses column headers from the first row and supports bracketed sheet identifiers like `FROM [Sheet1]`.
+
+### Changed
+
+- **True topological formula recalculation (`Workbook::recalculate`)**:
+  - Replaced the 50-pass iteration loop with Kahn's topological sort over `dependency::parse_references` (supporting same-sheet and cross-sheet cell/range references in `O(V + E)` with no pass ceiling, and explicitly reporting remaining cycle nodes as `"circular reference"`).
+- **Removed unused dependencies**:
+  - Removed unused `png` from `ferroxl` and unused `serde` from `ferroxl-mcp`.
+  - Cleaned up Cargo manifest warnings (`workspace.package.description` and redundant `package.homepage`).
+
+### Fixed
+
+- **`sql_query` correctness & performance**:
+  - Replaced `" | "` string-joined `GROUP BY` keys with a typed `GroupKey` (`Null`, `Bool`, `Number` via `total_cmp`, `Text`) to prevent key collisions and keep `NULL` distinct from `""`.
+  - Upgraded `like_match` to support middle/multiple `%` and `_` single-character wildcards.
+  - Preserved identifier-like numeric strings with leading zeros (e.g. `"01234"`) as text, formatted `Duration` via `.to_string()`, and avoided double-`#` on `CellValue::Error`.
+  - Borrowed rows during `WHERE` filtering and `GROUP BY` aggregation instead of cloning.
+- Resolved `cargo fmt` and `clippy::manual-strip` issues.
 
 
 ## [0.2.0] - 2026-10-29

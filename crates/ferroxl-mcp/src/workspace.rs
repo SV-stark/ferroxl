@@ -6,14 +6,25 @@
 //! reaching somewhere the user never meant, and it gives the tools a documented boundary
 //! an agent can reason about.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use ferroxl::{LoadOptions, Workbook};
+
+#[derive(Debug)]
+struct SessionEntry {
+    workbook: Workbook,
+    dirty: bool,
+}
 
 /// A rooted view of the filesystem, with the helpers the tools need.
 #[derive(Debug, Clone)]
 pub struct Workspace {
     root: PathBuf,
+    sessions: Arc<Mutex<BTreeMap<PathBuf, SessionEntry>>>,
+    auto_session: bool,
+    compact_tools: bool,
 }
 
 impl Workspace {
@@ -23,7 +34,32 @@ impl Workspace {
         std::fs::create_dir_all(&root)?;
         Ok(Workspace {
             root: normalise(&root),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            auto_session: false,
+            compact_tools: false,
         })
+    }
+
+    /// Enable or disable automatic session caching on load/save.
+    pub fn with_auto_session(mut self, enabled: bool) -> Self {
+        self.auto_session = enabled;
+        self
+    }
+
+    /// Whether automatic session caching is enabled.
+    pub fn auto_session(&self) -> bool {
+        self.auto_session
+    }
+
+    /// Enable or disable compact meta-tool discovery in `tools/list`.
+    pub fn with_compact_tools(mut self, enabled: bool) -> Self {
+        self.compact_tools = enabled;
+        self
+    }
+
+    /// Whether compact meta-tool discovery is enabled.
+    pub fn compact_tools(&self) -> bool {
+        self.compact_tools
     }
 
     /// The directory every path is resolved against.
@@ -68,26 +104,184 @@ impl Workspace {
         Ok(resolved)
     }
 
-    /// Read a workbook from disk.
+    /// Read a workbook from the session cache if open, otherwise from disk.
     pub fn load(&self, path: &str, options: LoadOptions) -> Result<Workbook, String> {
         let resolved = self.resolve_spreadsheet(path)?;
+        if let Ok(sessions) = self.sessions.lock() {
+            if let Some(entry) = sessions.get(&resolved) {
+                return Ok(entry.workbook.clone());
+            }
+        }
         if !resolved.exists() {
             return Err(format!("no such workbook: {path}"));
         }
-        ferroxl::load_workbook(&resolved, options)
-            .map_err(|e| format!("could not read {path}: {e}"))
+        let workbook = ferroxl::load_workbook(&resolved, options)
+            .map_err(|e| format!("could not read {path}: {e}"))?;
+        if self.auto_session {
+            if let Ok(mut sessions) = self.sessions.lock() {
+                sessions.insert(
+                    resolved,
+                    SessionEntry {
+                        workbook: workbook.clone(),
+                        dirty: false,
+                    },
+                );
+            }
+        }
+        Ok(workbook)
     }
 
-    /// Write a workbook back to disk.
+    /// Write a workbook into the session cache if open (or in auto-session mode),
+    /// otherwise flush directly to disk.
     pub fn save(&self, workbook: Workbook, path: &str) -> Result<(), String> {
         let resolved = self.resolve_spreadsheet(path)?;
+        if let Ok(mut sessions) = self.sessions.lock() {
+            if self.auto_session || sessions.contains_key(&resolved) {
+                sessions.insert(
+                    resolved,
+                    SessionEntry {
+                        workbook,
+                        dirty: true,
+                    },
+                );
+                return Ok(());
+            }
+        }
+        self.write_to_disk(workbook, &resolved, path)
+    }
+
+    /// Explicitly open a workbook into the in-memory session cache.
+    pub fn open_session(&self, path: &str, options: LoadOptions) -> Result<bool, String> {
+        let resolved = self.resolve_spreadsheet(path)?;
+        if let Ok(sessions) = self.sessions.lock() {
+            if sessions.contains_key(&resolved) {
+                return Ok(false);
+            }
+        }
+        if !resolved.exists() {
+            return Err(format!("no such workbook: {path}"));
+        }
+        let workbook = ferroxl::load_workbook(&resolved, options)
+            .map_err(|e| format!("could not read {path}: {e}"))?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "session cache lock poisoned".to_string())?;
+        sessions.insert(
+            resolved,
+            SessionEntry {
+                workbook,
+                dirty: false,
+            },
+        );
+        Ok(true)
+    }
+
+    /// Flush a cached session workbook to disk, optionally removing it from memory.
+    pub fn save_session(&self, path: &str, close: bool) -> Result<bool, String> {
+        let resolved = self.resolve_spreadsheet(path)?;
+        let (workbook, was_dirty) = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| "session cache lock poisoned".to_string())?;
+            let entry = sessions
+                .get_mut(&resolved)
+                .ok_or_else(|| format!("no open session for {path}"))?;
+            let wb = entry.workbook.clone();
+            let was_dirty = entry.dirty;
+            (wb, was_dirty)
+        };
+        self.write_to_disk(workbook, &resolved, path)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "session cache lock poisoned".to_string())?;
+        if close {
+            sessions.remove(&resolved);
+        } else if let Some(entry) = sessions.get_mut(&resolved) {
+            entry.dirty = false;
+        }
+        Ok(was_dirty)
+    }
+
+    /// Close a cached session workbook without writing. Refuses if dirty unless `discard`.
+    pub fn close_session(&self, path: &str, discard: bool) -> Result<bool, String> {
+        let resolved = self.resolve_spreadsheet(path)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| "session cache lock poisoned".to_string())?;
+        let entry = sessions
+            .get(&resolved)
+            .ok_or_else(|| format!("no open session for {path}"))?;
+        if entry.dirty && !discard {
+            return Err(format!(
+                "session {path} has unsaved changes; call save_session first or pass discard: true"
+            ));
+        }
+        let was_dirty = entry.dirty;
+        sessions.remove(&resolved);
+        Ok(was_dirty)
+    }
+
+    /// Return `(relative_path, dirty)` for every open session workbook.
+    pub fn list_sessions(&self) -> Vec<(String, bool)> {
+        let Ok(sessions) = self.sessions.lock() else {
+            return Vec::new();
+        };
+        sessions
+            .iter()
+            .map(|(path, entry)| {
+                let display = path
+                    .strip_prefix(&self.root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                (display, entry.dirty)
+            })
+            .collect()
+    }
+
+    /// Flush all dirty session workbooks to disk (used on clean server shutdown).
+    pub fn flush_all_sessions(&self) -> Result<usize, String> {
+        let dirty: Vec<(PathBuf, Workbook)> = {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| "session cache lock poisoned".to_string())?;
+            sessions
+                .iter()
+                .filter(|(_, entry)| entry.dirty)
+                .map(|(path, entry)| (path.clone(), entry.workbook.clone()))
+                .collect()
+        };
+        let count = dirty.len();
+        for (resolved, workbook) in dirty {
+            let display = resolved.to_string_lossy();
+            self.write_to_disk(workbook, &resolved, &display)?;
+            if let Ok(mut sessions) = self.sessions.lock() {
+                if let Some(entry) = sessions.get_mut(&resolved) {
+                    entry.dirty = false;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    fn write_to_disk(
+        &self,
+        workbook: Workbook,
+        resolved: &Path,
+        label: &str,
+    ) -> Result<(), String> {
         if let Some(parent) = resolved.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
         }
         workbook
-            .save(&resolved)
-            .map_err(|e| format!("could not write {path}: {e}"))
+            .save(resolved)
+            .map_err(|e| format!("could not write {label}: {e}"))
     }
 
     /// Read a non-spreadsheet file, such as an image to embed.

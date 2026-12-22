@@ -26,9 +26,10 @@ order. The recalculation order was available before the engine: `Worksheet::trac
 gives the topological order for a cell, and `Worksheet::circular_references` finds the nodes
 that have none. That was roughly a fifth of the work, and it was built for a different reason.
 
-The shipped engine evaluates in one pass over reading order, so a formula reading another
-formula's cell sees it as blank. `trace_precedents` is the order to do it properly, which is
-the next step rather than a redesign.
+The engine now runs in an iterative multi-pass propagation loop (up to 50 passes), so
+chained formulas resolve once their precedents are computed. `trace_precedents` and
+`circular_references` remain the foundation for true topological ordering and cycle
+reporting.
 
 ### Why it was not shipped whole
 

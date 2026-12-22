@@ -574,6 +574,154 @@ fn change_range(workspace: &Workspace, args: &Args, change: Merge) -> Handled {
     ))
 }
 
+/// Sort rows in a rectangular range in place by a column header, column letter, or 1-based offset.
+pub fn sort_range(workspace: &Workspace, args: &Args) -> Handled {
+    let path = args.require_str("path")?;
+    let by = args.require_str("by")?;
+    let descending = args.opt_bool("descending", false);
+    let has_header = args.opt_bool("has_header", true);
+    let case_sensitive = args.opt_bool("case_sensitive", false);
+
+    let (mut workbook, index) = open_for_edit(workspace, args)?;
+    let sheet = &mut workbook.worksheets[index];
+    let range = crate::handlers::used_range(sheet, args)?;
+
+    let (start_str, end_str) = range
+        .split_once(':')
+        .ok_or_else(|| format!("sort_range expects a range like \"A1:D20\", not {range:?}"))?;
+    let (sc_letter, sr) = ferroxl::coordinate_from_string(start_str).map_err(err)?;
+    let (ec_letter, er) = ferroxl::coordinate_from_string(end_str).map_err(err)?;
+    let sc = ferroxl::column_index_from_string(&sc_letter).map_err(err)?;
+    let ec = ferroxl::column_index_from_string(&ec_letter).map_err(err)?;
+    let (start_col, end_col) = (sc.min(ec), sc.max(ec));
+    let (start_row, end_row) = (sr.min(er), sr.max(er));
+
+    let data_start_row = if has_header { start_row + 1 } else { start_row };
+    if data_start_row > end_row {
+        return Ok((
+            format!("no data rows to sort in {range}"),
+            json!({ "path": path, "sheet": sheet.title, "range": range, "rows_sorted": 0 }),
+        ));
+    }
+
+    // Resolve sort column: 1-based index, header text (when has_header), or column letter.
+    let width = (end_col - start_col + 1) as usize;
+    let key_offset: usize = if let Ok(one_based) = by.trim().parse::<usize>() {
+        if one_based == 0 || one_based > width {
+            return Err(format!(
+                "column index {one_based} is out of range 1..={width}"
+            ));
+        }
+        one_based - 1
+    } else {
+        let mut found = None;
+        if has_header {
+            for offset in 0..width {
+                let col_letter =
+                    ferroxl::get_column_letter(start_col + offset as u32).map_err(err)?;
+                let coord = format!("{col_letter}{start_row}");
+                let header = sheet
+                    .cell_value(&coord)
+                    .map(|v| values::to_display(&v))
+                    .unwrap_or_default();
+                if header.trim().eq_ignore_ascii_case(by.trim()) {
+                    found = Some(offset);
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            if let Ok(col_idx) = ferroxl::column_index_from_string(&by.trim().to_ascii_uppercase())
+            {
+                if col_idx >= start_col && col_idx <= end_col {
+                    found = Some((col_idx - start_col) as usize);
+                }
+            }
+        }
+        found.ok_or_else(|| format!("could not resolve sort column {by:?} within range {range}"))?
+    };
+
+    // Snapshot every row (value + style) within the data region.
+    let mut rows: Vec<Vec<(CellValue, Option<ferroxl::Style>)>> = Vec::new();
+    for r in data_start_row..=end_row {
+        let mut row_cells = Vec::with_capacity(width);
+        for c in start_col..=end_col {
+            let col_letter = ferroxl::get_column_letter(c).map_err(err)?;
+            let coord = format!("{col_letter}{r}");
+            let value = sheet.cell_value(&coord).unwrap_or(CellValue::None);
+            let style = sheet.get_style_read_only(&coord).cloned();
+            row_cells.push((value, style));
+        }
+        rows.push(row_cells);
+    }
+
+    let cmp_values = |a: &CellValue, b: &CellValue| -> std::cmp::Ordering {
+        // Empty cells always sort last regardless of direction.
+        match (matches!(a, CellValue::None), matches!(b, CellValue::None)) {
+            (true, true) => return std::cmp::Ordering::Equal,
+            (true, false) => return std::cmp::Ordering::Greater,
+            (false, true) => return std::cmp::Ordering::Less,
+            (false, false) => {}
+        }
+        let ord = match (a, b) {
+            (CellValue::Number(x), CellValue::Number(y)) => x.total_cmp(y),
+            (CellValue::Bool(x), CellValue::Bool(y)) => x.cmp(y),
+            (CellValue::Date(x), CellValue::Date(y)) => x.cmp(y),
+            (CellValue::DateTime(x), CellValue::DateTime(y)) => x.cmp(y),
+            (CellValue::Time(x), CellValue::Time(y)) => x.cmp(y),
+            _ => {
+                let sa = values::to_display(a);
+                let sb = values::to_display(b);
+                if case_sensitive {
+                    sa.cmp(&sb)
+                } else {
+                    sa.to_lowercase().cmp(&sb.to_lowercase())
+                }
+            }
+        };
+        if descending {
+            ord.reverse()
+        } else {
+            ord
+        }
+    };
+
+    rows.sort_by(|r1, r2| cmp_values(&r1[key_offset].0, &r2[key_offset].0));
+
+    let rows_sorted = rows.len();
+    for (idx, row_cells) in rows.into_iter().enumerate() {
+        let r = data_start_row + idx as u32;
+        for (offset, (value, style)) in row_cells.into_iter().enumerate() {
+            let col_letter = ferroxl::get_column_letter(start_col + offset as u32).map_err(err)?;
+            let coord = format!("{col_letter}{r}");
+            sheet.set(&coord, value).map_err(err)?;
+            if let Some(st) = style {
+                sheet.set_style(&coord, st).map_err(err)?;
+            }
+        }
+    }
+
+    let sheet_title = sheet.title().to_string();
+    workspace.save(workbook, &path)?;
+    let dir = if descending {
+        "descending"
+    } else {
+        "ascending"
+    };
+    let summary = format!("sorted {rows_sorted} rows in {range} on {sheet_title} by {by} ({dir})");
+    Ok((
+        summary,
+        json!({
+            "path": path,
+            "sheet": sheet_title,
+            "range": range,
+            "by": by,
+            "descending": descending,
+            "rows_sorted": rows_sorted,
+        }),
+    ))
+}
+
 /// The structured payload a test needs to see the file's state after an edit.
 #[allow(dead_code)]
 fn payload(path: &str, sheet: String, extra: Value) -> Value {

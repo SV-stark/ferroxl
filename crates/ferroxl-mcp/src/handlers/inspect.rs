@@ -134,18 +134,116 @@ pub fn describe_sheet(workspace: &Workspace, args: &Args) -> Handled {
     Ok((summary, payload))
 }
 
-/// Read a rectangle of cells.
+/// Read a rectangle of cells, optionally filtering rows by a column predicate.
 pub fn read_cells(workspace: &Workspace, args: &Args) -> Handled {
     let workbook = open(workspace, args)?;
     let index = sheet_index(&workbook, args)?;
     let sheet = &workbook.worksheets[index];
     let range = used_range(sheet, args)?;
     let include_empty = args.opt_bool("include_empty", true);
+
+    let filter_obj = args.opt_object("filter");
     let cells = cells_in_range(sheet, &range)?;
+
+    let allowed_rows: Option<std::collections::HashSet<u32>> = if let Some(filter) = filter_obj {
+        let col_name = filter
+            .get("column")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "filter.column must be a string".to_string())?;
+        let op = filter
+            .get("op")
+            .and_then(|v| v.as_str())
+            .unwrap_or("eq")
+            .to_ascii_lowercase();
+        let target = filter.get("value");
+
+        let (start_str, end_str) = range.split_once(':').unwrap_or((&range, &range));
+        let (sc_letter, sr) = ferroxl::coordinate_from_string(start_str).map_err(err)?;
+        let (ec_letter, er) = ferroxl::coordinate_from_string(end_str).map_err(err)?;
+        let sc = ferroxl::column_index_from_string(&sc_letter).map_err(err)?;
+        let ec = ferroxl::column_index_from_string(&ec_letter).map_err(err)?;
+        let (start_col, end_col) = (sc.min(ec), sc.max(ec));
+        let (start_row, end_row) = (sr.min(er), sr.max(er));
+
+        let mut target_col = None;
+        for c in start_col..=end_col {
+            let letter = ferroxl::get_column_letter(c).map_err(err)?;
+            let header = sheet
+                .cell_value(&format!("{letter}{start_row}"))
+                .map(|v| values::to_display(&v))
+                .unwrap_or_default();
+            if header.trim().eq_ignore_ascii_case(col_name.trim())
+                || letter.eq_ignore_ascii_case(col_name.trim())
+            {
+                target_col = Some(letter);
+                break;
+            }
+        }
+        let target_col = target_col
+            .ok_or_else(|| format!("filter column {col_name:?} not found in range {range}"))?;
+
+        let mut kept = std::collections::HashSet::new();
+        // Always include the header row so agents retain column labels.
+        kept.insert(start_row);
+        for r in (start_row + 1)..=end_row {
+            let val = sheet
+                .cell_value(&format!("{target_col}{r}"))
+                .unwrap_or(CellValue::None);
+            let display = values::to_display(&val);
+            let num = match &val {
+                CellValue::Number(n) => Some(*n),
+                _ => display.trim().replace(',', "").parse::<f64>().ok(),
+            };
+            let target_str = target
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            let target_num =
+                target.and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok()));
+
+            let matches = match op.as_str() {
+                "is_empty" => matches!(val, CellValue::None) || display.trim().is_empty(),
+                "not_empty" => !matches!(val, CellValue::None) && !display.trim().is_empty(),
+                "eq" | "=" | "==" => match (num, target_num) {
+                    (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+                    _ => display.eq_ignore_ascii_case(&target_str),
+                },
+                "neq" | "!=" | "<>" => match (num, target_num) {
+                    (Some(a), Some(b)) => (a - b).abs() >= 1e-9,
+                    _ => !display.eq_ignore_ascii_case(&target_str),
+                },
+                "gt" | ">" => matches!((num, target_num), (Some(a), Some(b)) if a > b),
+                "gte" | ">=" => matches!((num, target_num), (Some(a), Some(b)) if a >= b),
+                "lt" | "<" => matches!((num, target_num), (Some(a), Some(b)) if a < b),
+                "lte" | "<=" => matches!((num, target_num), (Some(a), Some(b)) if a <= b),
+                "contains" => display.to_lowercase().contains(&target_str.to_lowercase()),
+                "startswith" => display
+                    .to_lowercase()
+                    .starts_with(&target_str.to_lowercase()),
+                "endswith" => display.to_lowercase().ends_with(&target_str.to_lowercase()),
+                other => return Err(format!("unsupported filter op {other:?}")),
+            };
+            if matches {
+                kept.insert(r);
+            }
+        }
+        Some(kept)
+    } else {
+        None
+    };
 
     let mut rows: Vec<Value> = Vec::new();
     let mut included = 0usize;
     for (coordinate, value) in cells {
+        if let Some(ref allowed) = allowed_rows {
+            if let Ok((_, row_num)) = ferroxl::coordinate_from_string(&coordinate) {
+                if !allowed.contains(&row_num) {
+                    continue;
+                }
+            }
+        }
         let empty = matches!(value, CellValue::None);
         if empty && !include_empty {
             continue;
@@ -1425,8 +1523,14 @@ pub fn scan_audit_anomalies(workspace: &Workspace, args: &Args) -> Handled {
         }
     }
 
-    let round_sum_threshold = args.opt_number("round_sum_threshold").unwrap_or(10000.0).abs();
-    let high_cash_threshold = args.opt_number("high_value_cash_threshold").unwrap_or(10000.0).abs();
+    let round_sum_threshold = args
+        .opt_number("round_sum_threshold")
+        .unwrap_or(10000.0)
+        .abs();
+    let high_cash_threshold = args
+        .opt_number("high_value_cash_threshold")
+        .unwrap_or(10000.0)
+        .abs();
 
     let suspense_keywords_raw = args.opt_str("suspense_keywords");
     let suspense_keywords: Vec<String> = match suspense_keywords_raw {
@@ -2034,24 +2138,32 @@ mod tests {
         let workspace = testing::workspace();
         let mut wb = ferroxl::Workbook::new();
         let s = wb.active_sheet_mut().unwrap();
-        s.set("A1", ferroxl::CellValue::text("Particulars")).unwrap();
-        s.set("B1", ferroxl::CellValue::text("Cash Balance")).unwrap();
+        s.set("A1", ferroxl::CellValue::text("Particulars"))
+            .unwrap();
+        s.set("B1", ferroxl::CellValue::text("Cash Balance"))
+            .unwrap();
         s.set("C1", ferroxl::CellValue::text("Narration")).unwrap();
 
         // Row 2: Negative cash balance
-        s.set("A2", ferroxl::CellValue::text("Closing Cash")).unwrap();
+        s.set("A2", ferroxl::CellValue::text("Closing Cash"))
+            .unwrap();
         s.set("B2", ferroxl::CellValue::Number(-500.0)).unwrap();
-        s.set("C2", ferroxl::CellValue::text("Cash in hand")).unwrap();
+        s.set("C2", ferroxl::CellValue::text("Cash in hand"))
+            .unwrap();
 
         // Row 3: Suspense plug entry
-        s.set("A3", ferroxl::CellValue::text("Unreconciled plug")).unwrap();
+        s.set("A3", ferroxl::CellValue::text("Unreconciled plug"))
+            .unwrap();
         s.set("B3", ferroxl::CellValue::Number(95216.0)).unwrap();
-        s.set("C3", ferroxl::CellValue::text("Difference to balance")).unwrap();
+        s.set("C3", ferroxl::CellValue::text("Difference to balance"))
+            .unwrap();
 
         // Row 4: High value cash self withdrawal
-        s.set("A4", ferroxl::CellValue::text("Self Withdrawal")).unwrap();
+        s.set("A4", ferroxl::CellValue::text("Self Withdrawal"))
+            .unwrap();
         s.set("B4", ferroxl::CellValue::Number(40000.0)).unwrap();
-        s.set("C4", ferroxl::CellValue::text("Paid by CASH to SELF")).unwrap();
+        s.set("C4", ferroxl::CellValue::text("Paid by CASH to SELF"))
+            .unwrap();
 
         workspace.save(wb, "audit_test.xlsx").unwrap();
 

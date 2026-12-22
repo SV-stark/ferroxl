@@ -58,8 +58,18 @@ fn main() -> ExitCode {
         .clone()
         .or_else(|| std::env::var("FERROXL_ROOT").ok())
         .unwrap_or_else(|| ".".to_string());
+    let auto_session = options.session
+        || std::env::var("FERROXL_SESSION")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+    let compact_tools = options.compact
+        || std::env::var("FERROXL_COMPACT")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
     let workspace = match Workspace::new(&root) {
-        Ok(workspace) => workspace,
+        Ok(workspace) => workspace
+            .with_auto_session(auto_session)
+            .with_compact_tools(compact_tools),
         Err(error) => {
             eprintln!("{SERVER_NAME}: cannot use {root:?} as a workspace: {error}");
             return ExitCode::FAILURE;
@@ -95,6 +105,10 @@ fn run(workspace: &Workspace) -> ExitCode {
             }
         }
     }
+    if let Err(error) = workspace.flush_all_sessions() {
+        eprintln!("{SERVER_NAME}: failed to flush dirty sessions on exit: {error}");
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }
 
@@ -126,9 +140,20 @@ fn dispatch(workspace: &Workspace, request: &Request) -> Result<Value, rpc::RpcF
     match request.method.as_str() {
         "initialize" => Ok(initialize(request)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({
-            "tools": tools::catalogue().iter().map(tools::ToolSpec::to_json).collect::<Vec<_>>(),
-        })),
+        "tools/list" => {
+            let list = if workspace.compact_tools() {
+                tools::compact_catalogue()
+                    .iter()
+                    .map(tools::ToolSpec::to_json)
+                    .collect::<Vec<_>>()
+            } else {
+                tools::catalogue()
+                    .iter()
+                    .map(tools::ToolSpec::to_json)
+                    .collect::<Vec<_>>()
+            };
+            Ok(json!({ "tools": list }))
+        }
         "tools/call" => call_tool(workspace, request),
         other => Err(rpc::RpcFailure::method_not_found(other)),
     }
@@ -170,6 +195,94 @@ fn call_tool(workspace: &Workspace, request: &Request) -> Result<Value, rpc::Rpc
         .get("arguments")
         .cloned()
         .unwrap_or(Value::Null);
+    match name.as_str() {
+        "list_tool_groups" => {
+            let args = tools::Args::new(&arguments);
+            let filter = args.opt_str("group");
+            let mut groups: std::collections::BTreeMap<&'static str, Vec<Value>> =
+                std::collections::BTreeMap::new();
+            for tool in tools::catalogue() {
+                let group = tools::group_of(tool.name);
+                if let Some(ref wanted) = filter {
+                    if !group.eq_ignore_ascii_case(wanted) {
+                        continue;
+                    }
+                }
+                let first_sentence = tool
+                    .description
+                    .split('.')
+                    .next()
+                    .unwrap_or(tool.description)
+                    .trim();
+                groups.entry(group).or_default().push(json!({
+                    "name": tool.name,
+                    "summary": first_sentence,
+                }));
+            }
+            let total: usize = groups.values().map(Vec::len).sum();
+            let summary = format!("{total} tool(s) across {} group(s)", groups.len());
+            return Ok(rpc::tool_result(&summary, json!({ "groups": groups })));
+        }
+        "describe_tool" => {
+            let args = tools::Args::new(&arguments);
+            let mut wanted: Vec<String> = Vec::new();
+            if let Some(single) = args.opt_str("name") {
+                wanted.push(single);
+            }
+            if let Some(many) = args.opt_array("names") {
+                for item in many {
+                    if let Some(s) = item.as_str() {
+                        wanted.push(s.to_string());
+                    }
+                }
+            }
+            if wanted.is_empty() {
+                return Ok(rpc::tool_error("pass `name` or `names` to describe_tool"));
+            }
+            let mut specs = Vec::new();
+            let mut missing = Vec::new();
+            for tool_name in wanted {
+                match tools::find(&tool_name) {
+                    Some(spec) => specs.push(spec.to_json()),
+                    None => missing.push(tool_name),
+                }
+            }
+            let summary = if missing.is_empty() {
+                format!("returned {} tool schema(s)", specs.len())
+            } else {
+                format!(
+                    "returned {} schema(s); unknown: {}",
+                    specs.len(),
+                    missing.join(", ")
+                )
+            };
+            return Ok(rpc::tool_result(
+                &summary,
+                json!({ "tools": specs, "missing": missing }),
+            ));
+        }
+        "call_tool" => {
+            let args = tools::Args::new(&arguments);
+            let inner_name = match args.require_str("name") {
+                Ok(n) => n,
+                Err(msg) => return Ok(rpc::tool_error(&msg)),
+            };
+            let inner_args = args
+                .opt_object("arguments")
+                .cloned()
+                .map(Value::Object)
+                .unwrap_or(Value::Null);
+            return match handlers::call(workspace, &inner_name, &inner_args) {
+                Ok((summary, structured)) => Ok(rpc::tool_result(&summary, structured)),
+                Err(handlers::ToolFailure::Failed(message)) => Ok(rpc::tool_error(&message)),
+                Err(handlers::ToolFailure::Unknown(n)) => Err(rpc::RpcFailure::tool_not_found(&n)),
+                Err(handlers::ToolFailure::Broken(message)) => {
+                    Err(rpc::RpcFailure::internal(message))
+                }
+            };
+        }
+        _ => {}
+    }
     match handlers::call(workspace, &name, &arguments) {
         Ok((summary, structured)) => Ok(rpc::tool_result(&summary, structured)),
         // A tool that ran and failed is reported in-band, so the model can read the
@@ -185,6 +298,8 @@ fn call_tool(workspace: &Workspace, request: &Request) -> Result<Value, rpc::Rpc
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Options {
     root: Option<String>,
+    session: bool,
+    compact: bool,
     help: bool,
     version: bool,
 }
@@ -203,6 +318,8 @@ impl Options {
             match argument.as_str() {
                 "-h" | "--help" => options.help = true,
                 "-V" | "--version" => options.version = true,
+                "--session" => options.session = true,
+                "--compact" => options.compact = true,
                 "--root" => {
                     let value = args
                         .next()
@@ -223,11 +340,15 @@ impl Options {
         format!(
             "{SERVER_NAME} {} — a Model Context Protocol server for Excel workbooks\n\
              \n\
-             USAGE:\n    {SERVER_NAME} [--root <directory>]\n\
+             USAGE:\n    {SERVER_NAME} [--root <directory>] [--session] [--compact]\n\
              \n\
              OPTIONS:\n\
              \x20   --root <directory>  Bound every path the tools may touch. Defaults to\n\
              \x20                       $FERROXL_ROOT, then the working directory.\n\
+             \x20   --session           Cache loaded workbooks in memory and flush on save_session\n\
+             \x20                       or clean exit. Also enabled by FERROXL_SESSION=1.\n\
+             \x20   --compact           Advertise 3 meta-tools (list_tool_groups, describe_tool,\n\
+             \x20                       call_tool) to minimize context usage. Also FERROXL_COMPACT=1.\n\
              \x20   -h, --help          Print this help and exit.\n\
              \x20   -V, --version       Print the version and exit.\n\
              \n\

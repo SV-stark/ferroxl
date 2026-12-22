@@ -8,7 +8,6 @@ description = "ferroxl-mcp: a Model Context Protocol server exposing ferroxl spr
 keywords = ["excel", "xlsx", "spreadsheet", "mcp", "ai"]
 categories = ["command-line-utilities"]
 repository = "https://github.com/SV-stark/ferroxl"
-homepage = "https://github.com/SV-stark/ferroxl"
 documentation = "https://docs.rs/ferroxl-mcp"
 readme = "README.md"
 exclude = [".github", "target"]
@@ -20,6 +19,5 @@ path = "src/main.rs"
 [dependencies]
 chrono.workspace = true
 ferroxl.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
