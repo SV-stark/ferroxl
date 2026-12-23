@@ -202,7 +202,7 @@ pub fn write_content_types(workbook: &Workbook) -> String {
                 ],
             ));
         }
-        if !sheet.charts.is_empty() || !sheet.images.is_empty() {
+        if sheet.has_new_drawings() {
             let part = format!("/xl/drawings/drawing{drawing_id}.xml");
             if !seen_parts.contains(&part) {
                 root.append(Element::with_attributes(

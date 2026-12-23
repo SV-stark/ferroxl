@@ -238,7 +238,7 @@ impl ExcelWriter {
     fn sheet_xml(&self, sheet: &Worksheet, index: usize) -> Result<String> {
         let xml = write_worksheet(sheet, &self.string_table, &self.style_tables)?;
         let mut produced: Vec<&str> = Vec::new();
-        if !sheet.charts.is_empty() || !sheet.images.is_empty() {
+        if sheet.has_new_drawings() {
             produced.push("drawing");
             produced.push("picture");
         }
@@ -324,7 +324,7 @@ impl ExcelWriter {
             ids.table_id += 1;
         }
 
-        let has_drawings = !sheet.charts.is_empty() || !sheet.images.is_empty();
+        let has_drawings = sheet.has_new_drawings();
         let rels_path = format!("{PACKAGE_WORKSHEETS}/_rels/sheet{}.xml.rels", index + 1);
         let preserved = &self.workbook.preserved;
         let has_preserved = preserved

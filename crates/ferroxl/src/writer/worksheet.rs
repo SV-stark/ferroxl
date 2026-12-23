@@ -170,7 +170,7 @@ fn write_worksheet_tail(doc: &mut XmlWriter, worksheet: &Worksheet) -> Result<()
         }
         doc.end_tag("headerFooter");
     }
-    if !worksheet.charts.is_empty() || !worksheet.images.is_empty() {
+    if worksheet.has_new_drawings() {
         doc.tag(
             "drawing",
             [(format!("{}:id", crate::xml::constants::REL_PREFIX), "rId1")],
@@ -823,7 +823,7 @@ pub fn write_worksheet_rels(
         }
         root.append(node);
     }
-    if !worksheet.charts.is_empty() || !worksheet.images.is_empty() {
+    if worksheet.has_new_drawings() {
         let mut node = Element::new(format!("{{{PKG_REL_NS}}}Relationship"));
         node.set("Id", "rId1");
         node.set("Type", format!("{REL_NS}/drawing"));

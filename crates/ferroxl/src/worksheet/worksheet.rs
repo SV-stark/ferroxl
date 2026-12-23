@@ -93,6 +93,12 @@ pub struct Worksheet {
     merged_cells: Vec<String>,
     /// Comment count, maintained by the writer.
     comment_count: usize,
+    /// Number of charts loaded from preserved drawing parts (so re-saving does not
+    /// duplicate them alongside the preserved XML).
+    pub(crate) loaded_charts_count: usize,
+    /// Number of images loaded from preserved drawing parts (so re-saving does not
+    /// duplicate them alongside the preserved XML).
+    pub(crate) loaded_images_count: usize,
     /// The raw worksheet XML, preserved for VBA workbooks.
     pub xml_source: Option<Vec<u8>>,
     /// The worksheet index within its workbook.
@@ -181,6 +187,8 @@ impl Worksheet {
             conditional_formatting: ConditionalFormatting::new(),
             merged_cells: Vec::new(),
             comment_count: 0,
+            loaded_charts_count: 0,
+            loaded_images_count: 0,
             xml_source: None,
             index,
         };
@@ -853,6 +861,11 @@ impl Worksheet {
         } else {
             Some(normalised)
         };
+    }
+
+    /// Whether charts or images were added beyond those loaded from preserved drawing parts.
+    pub(crate) fn has_new_drawings(&self) -> bool {
+        self.charts.len() > self.loaded_charts_count || self.images.len() > self.loaded_images_count
     }
 
     /// The comment count used by the writer.

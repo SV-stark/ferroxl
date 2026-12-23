@@ -141,6 +141,8 @@ pub fn read_drawings_for_sheet(
             }
         }
     }
+    worksheet.loaded_charts_count = worksheet.charts.len();
+    worksheet.loaded_images_count = worksheet.images.len();
 }
 
 /// Parse chart XML into a [`Chart`] capturing type, title, and data series references.
