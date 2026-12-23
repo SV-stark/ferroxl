@@ -33,7 +33,7 @@ sandbox: a caller that can launch this process can already do whatever it likes.
 
 ```console
 $ ferroxl-mcp --help
-ferroxl-mcp 0.3.0 - a Model Context Protocol server for Excel workbooks
+ferroxl-mcp 0.4.0 - a Model Context Protocol server for Excel workbooks
 
 USAGE:
     ferroxl-mcp [--root <directory>]
@@ -125,7 +125,7 @@ The server can evaluate formulas in two ways:
 - `evaluate_formula`: Sandbox formula evaluation against active sheet context without saving.
 - `recalculate_workbook`: Evaluates formulas in multi-pass dependency order (up to 50 passes) and caches computed results into `<v>` tags, returning a structured audit report of computed and unresolved formulas. This enables downstream consumers (Pandas, openpyxl `data_only=True`, web viewers) to read evaluated numbers.
 
-The formula engine supports 68 standard and financial functions, including `VLOOKUP`, `XLOOKUP`, `HLOOKUP`, `INDEX`, `MATCH`, `SUMIFS`, `COUNTIFS`, `SUMIF`, `COUNTIF`, `SUMPRODUCT`, `MEDIAN`, and handles whole-column ranges (`A:A`) and single-quoted Unicode sheet names.
+The formula engine supports 142 standard, date/time, financial, dynamic array, and audit functions, including `VLOOKUP`, `XLOOKUP`, `HLOOKUP`, `INDEX`, `MATCH`, `SUMIFS`, `COUNTIFS`, `AVERAGEIFS`, `MAXIFS`, `MINIFS`, `NPV`, `IRR`, `XIRR`, `PMT`, `SUBTOTAL`, `TEXTJOIN`, `LET`, `FILTER`, `UNIQUE`, `SORT`, and `SEQUENCE`, and handles whole-column ranges (`A:A`), defined names, structured `Table[Column]` references, and single-quoted Unicode sheet names.
 
 ## Errors
 

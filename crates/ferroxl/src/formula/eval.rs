@@ -34,49 +34,92 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "ABS",
     "AND",
     "AVERAGE",
+    "AVERAGEIF",
+    "AVERAGEIFS",
     "CEILING",
+    "CHAR",
     "CHOOSE",
+    "CHOOSECOLS",
+    "CHOOSEROWS",
+    "CLEAN",
+    "CODE",
     "COLUMNS",
     "CONCAT",
     "CONCATENATE",
     "COUNT",
     "COUNTA",
+    "COUNTBLANK",
     "COUNTIF",
     "COUNTIFS",
+    "DATE",
+    "DATEDIF",
+    "DAY",
+    "DAYS",
+    "DROP",
+    "EDATE",
+    "EOMONTH",
+    "ERROR.TYPE",
+    "EXACT",
     "EXP",
     "FALSE",
+    "FILTER",
     "FIND",
     "FLOOR",
+    "FV",
     "HLOOKUP",
+    "HOUR",
+    "HSTACK",
     "IF",
     "IFERROR",
     "IFNA",
     "IFS",
     "INDEX",
     "INT",
+    "IRR",
     "ISBLANK",
+    "ISERR",
     "ISERROR",
     "ISLOGICAL",
     "ISNA",
+    "ISNONTEXT",
     "ISNUMBER",
     "ISTEXT",
+    "LARGE",
     "LEFT",
     "LEN",
+    "LET",
     "LN",
     "LOG",
     "LOG10",
     "LOWER",
     "MATCH",
     "MAX",
+    "MAXIFS",
     "MEDIAN",
     "MID",
     "MIN",
+    "MINIFS",
+    "MINUTE",
     "MOD",
+    "MONTH",
+    "N",
+    "NA",
+    "NETWORKDAYS",
     "NOT",
+    "NOW",
+    "NPER",
+    "NPV",
+    "NUMBERVALUE",
     "OR",
+    "PMT",
     "POWER",
     "PRODUCT",
     "PROPER",
+    "PV",
+    "RANK",
+    "RANK.EQ",
+    "RATE",
+    "REPLACE",
     "REPT",
     "RIGHT",
     "ROUND",
@@ -84,21 +127,52 @@ pub const SUPPORTED_FUNCTIONS: &[&str] = &[
     "ROUNDUP",
     "ROWS",
     "SEARCH",
+    "SECOND",
+    "SEQUENCE",
     "SIGN",
+    "SMALL",
+    "SORT",
     "SQRT",
+    "STDEV",
+    "STDEV.P",
+    "STDEV.S",
     "SUBSTITUTE",
+    "SUBTOTAL",
     "SUM",
     "SUMIF",
     "SUMIFS",
     "SUMPRODUCT",
     "SWITCH",
+    "T",
+    "TAKE",
+    "TEXT",
+    "TEXTAFTER",
+    "TEXTBEFORE",
+    "TEXTJOIN",
+    "TEXTSPLIT",
+    "TIME",
+    "TOCOL",
+    "TODAY",
+    "TOROW",
+    "TRANSPOSE",
     "TRIM",
     "TRUE",
     "TRUNC",
+    "TYPE",
+    "UNIQUE",
     "UPPER",
     "VALUE",
+    "VAR.S",
     "VLOOKUP",
+    "VSTACK",
+    "WEEKDAY",
+    "WORKDAY",
+    "XIRR",
     "XLOOKUP",
+    "XNPV",
+    "XOR",
+    "YEAR",
+    "YEARFRAC",
 ];
 
 /// Whether this module can evaluate a formula naming `name`.
@@ -191,6 +265,16 @@ pub trait ValueSource {
 
     /// The maximum row index on this sheet, used to clip whole-column references.
     fn max_row(&self, _sheet: &str) -> Option<u32> {
+        None
+    }
+
+    /// Resolve a defined name (e.g. `TaxRate`, `SalesRange`) to `(sheet_title, target_range)`.
+    fn resolve_name(&self, _name: &str) -> Option<(String, String)> {
+        None
+    }
+
+    /// Resolve a structured table column reference (e.g. `Table1[Amount]`) to `(sheet_title, data_range)`.
+    fn resolve_table_column(&self, _table: &str, _column: &str) -> Option<(String, String)> {
         None
     }
 }
@@ -374,6 +458,24 @@ fn tokenize(input: &str) -> std::result::Result<Vec<Token>, String> {
                 let start = at;
                 while at < chars.len() && is_name_part(chars[at]) {
                     at += 1;
+                }
+                // Consume a structured table column specifier such as `Table1[Amount]`.
+                if at < chars.len() && chars[at] == '[' {
+                    let mut depth = 0usize;
+                    while at < chars.len() {
+                        let c = chars[at];
+                        if c == '[' {
+                            depth += 1;
+                        } else if c == ']' {
+                            depth = depth.saturating_sub(1);
+                            at += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        at += 1;
+                    }
                 }
                 let word: String = chars[start..at].iter().collect();
                 // A `$` may lead or trail a reference, so it has to be consumed here rather
@@ -743,12 +845,30 @@ fn resolve(
     source: &dyn ValueSource,
 ) -> std::result::Result<Resolved, Reason> {
     let body = body.trim();
+    // Structured table column reference: e.g. `Orders[Total]`.
+    if let Some((tbl, rest)) = body.split_once('[') {
+        if let Some(col) = rest.strip_suffix(']') {
+            if let Some((target_sheet, range)) = source.resolve_table_column(tbl.trim(), col.trim())
+            {
+                return resolve(&target_sheet, &range, source);
+            }
+            return Err(format!("unresolved table reference {body:?}"));
+        }
+    }
     let (start, end) = match body.split_once(':') {
         Some((start, end)) => (start, Some(end)),
         None => (body, None),
     };
     match end {
         None => {
+            if sheet == "__LET__" {
+                return Ok(Resolved::Single(readable(source.cell(sheet, start))));
+            }
+            if !looks_like_reference(start) {
+                if let Some((target_sheet, target)) = source.resolve_name(start) {
+                    return resolve(&target_sheet, &target, source);
+                }
+            }
             let start = normalise_reference(start)?;
             Ok(Resolved::Single(readable(source.cell(sheet, &start))))
         }
@@ -1057,6 +1177,45 @@ fn call_function(
         "SUMIFS" => return call_sumifs(arguments, sheet, source),
         "COUNTIF" => return call_countif(arguments, sheet, source),
         "COUNTIFS" => return call_countifs(arguments, sheet, source),
+        // -- Conditional Stats & SUBTOTAL --
+        "AVERAGEIF" => return call_averageif(arguments, sheet, source),
+        "AVERAGEIFS" => return call_averageifs(arguments, sheet, source),
+        "MAXIFS" => return call_maxifs(arguments, sheet, source),
+        "MINIFS" => return call_minifs(arguments, sheet, source),
+        "COUNTBLANK" => return call_countblank(arguments, sheet, source),
+        "RANK" | "RANK.EQ" => return call_rank(arguments, sheet, source),
+        "LARGE" | "SMALL" => return call_large_small(name, arguments, sheet, source),
+        "STDEV" | "STDEV.S" | "STDEV.P" | "VAR.S" => {
+            return call_stdev_var(name, arguments, sheet, source)
+        }
+        "SUBTOTAL" => return call_subtotal(arguments, sheet, source),
+        // -- Date & Time --
+        "DATE" | "YEAR" | "MONTH" | "DAY" | "TIME" | "HOUR" | "MINUTE" | "SECOND" | "TODAY"
+        | "NOW" | "WEEKDAY" | "EOMONTH" | "EDATE" | "DATEDIF" | "DAYS" | "NETWORKDAYS"
+        | "WORKDAY" | "YEARFRAC" => return call_date_time(name, arguments, sheet, source),
+        // -- Financial Core --
+        "NPV" => return call_npv(arguments, sheet, source),
+        "XNPV" => return call_xnpv(arguments, sheet, source),
+        "IRR" => return call_irr(arguments, sheet, source),
+        "XIRR" => return call_xirr(arguments, sheet, source),
+        "PMT" => return call_pmt(arguments, sheet, source),
+        "PV" => return call_pv(arguments, sheet, source),
+        "FV" => return call_fv(arguments, sheet, source),
+        "NPER" => return call_nper(arguments, sheet, source),
+        "RATE" => return call_rate(arguments, sheet, source),
+        // -- Text & Info / Logical / Error essentials --
+        "CHAR" | "CLEAN" | "CODE" | "EXACT" | "N" | "NUMBERVALUE" | "REPLACE" | "T" | "TEXT"
+        | "TEXTAFTER" | "TEXTBEFORE" | "TEXTJOIN" | "TEXTSPLIT" | "ERROR.TYPE" | "ISERR"
+        | "ISNONTEXT" | "NA" | "TYPE" | "XOR" => {
+            return call_text_info_extra(name, arguments, sheet, source)
+        }
+        // -- Dynamic Arrays & LET --
+        "SEQUENCE" | "UNIQUE" | "SORT" | "FILTER" | "TAKE" | "DROP" | "VSTACK" | "HSTACK"
+        | "TOCOL" | "TOROW" | "CHOOSEROWS" | "CHOOSECOLS" | "TRANSPOSE" => {
+            let (values, _, _) = eval_dynamic_array(name, arguments, sheet, source)?;
+            return Ok(values.into_iter().next().unwrap_or(error_value("#CALC!")));
+        }
+        "LET" => return call_let(arguments, sheet, source),
         "HLOOKUP" => return call_hlookup(arguments, sheet, source),
         "ROWS" => {
             if arguments.len() != 1 {
@@ -2025,6 +2184,1884 @@ fn call_hlookup(
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Date & Time functions (Windows 1900 epoch: 1899-12-30 = serial 0)
+// ---------------------------------------------------------------------------------------
+
+fn excel_epoch() -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(1899, 12, 30).expect("valid excel epoch")
+}
+
+fn serial_to_date(serial: f64) -> Option<chrono::NaiveDate> {
+    let days = serial.floor() as i64;
+    excel_epoch().checked_add_signed(chrono::Duration::days(days))
+}
+
+fn date_to_serial(date: chrono::NaiveDate) -> f64 {
+    (date - excel_epoch()).num_days() as f64
+}
+
+fn cell_to_serial(val: &CellValue) -> std::result::Result<f64, Reason> {
+    use chrono::Timelike;
+    match val {
+        CellValue::Number(n) => Ok(*n),
+        CellValue::Date(d) => Ok(date_to_serial(*d)),
+        CellValue::DateTime(dt) => {
+            let secs = dt.time().num_seconds_from_midnight() as f64;
+            Ok(date_to_serial(dt.date()) + secs / 86_400.0)
+        }
+        CellValue::Time(t) => Ok(t.num_seconds_from_midnight() as f64 / 86_400.0),
+        CellValue::Text(s) => {
+            let t = s.trim();
+            if let Ok(d) = chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d") {
+                return Ok(date_to_serial(d));
+            }
+            if let Ok(d) = chrono::NaiveDate::parse_from_str(t, "%d-%m-%Y") {
+                return Ok(date_to_serial(d));
+            }
+            if let Ok(d) = chrono::NaiveDate::parse_from_str(t, "%d/%m/%Y") {
+                return Ok(date_to_serial(d));
+            }
+            t.parse::<f64>()
+                .map_err(|_| format!("cannot interpret {t:?} as a date"))
+        }
+        CellValue::None => Ok(0.0),
+        CellValue::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        CellValue::Error(e) => Err(e.clone()),
+        _ => Err("value cannot be converted to a date serial".to_string()),
+    }
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    use chrono::Datelike;
+    let (ny, nm) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    chrono::NaiveDate::from_ymd_opt(ny, nm, 1)
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.day())
+        .unwrap_or(30)
+}
+
+fn add_months_naive(date: chrono::NaiveDate, months: i32) -> Option<chrono::NaiveDate> {
+    use chrono::Datelike;
+    let total = date.year() * 12 + (date.month() as i32 - 1) + months;
+    let target_year = total.div_euclid(12);
+    let target_month = (total.rem_euclid(12) + 1) as u32;
+    let max_day = days_in_month(target_year, target_month);
+    let target_day = date.day().min(max_day);
+    chrono::NaiveDate::from_ymd_opt(target_year, target_month, target_day)
+}
+
+fn collect_holiday_dates(
+    arg: &Node,
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::collections::BTreeSet<chrono::NaiveDate> {
+    let mut set = std::collections::BTreeSet::new();
+    match resolve_range(arg, sheet, source) {
+        Ok((vals, _, _)) => {
+            for v in vals {
+                if !matches!(v, CellValue::None) {
+                    if let Ok(s) = cell_to_serial(&v) {
+                        if let Some(d) = serial_to_date(s) {
+                            set.insert(d);
+                        }
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            if let Ok(v) = eval(arg, sheet, source) {
+                if let Ok(s) = cell_to_serial(&v) {
+                    if let Some(d) = serial_to_date(s) {
+                        set.insert(d);
+                    }
+                }
+            }
+        }
+    }
+    set
+}
+
+fn is_workday(
+    d: chrono::NaiveDate,
+    holidays: &std::collections::BTreeSet<chrono::NaiveDate>,
+) -> bool {
+    use chrono::Datelike;
+    !matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) && !holidays.contains(&d)
+}
+
+fn call_date_time(
+    name: &str,
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    use chrono::{Datelike, Timelike};
+    match name {
+        "TODAY" => {
+            let today = chrono::Local::now().date_naive();
+            Ok(CellValue::Number(date_to_serial(today)))
+        }
+        "NOW" => {
+            let now = chrono::Local::now().naive_local();
+            let secs = now.time().num_seconds_from_midnight() as f64;
+            Ok(CellValue::Number(
+                date_to_serial(now.date()) + secs / 86_400.0,
+            ))
+        }
+        "DATE" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let y = to_number(vals.first().unwrap_or(&CellValue::None))? as i32;
+            let m = to_number(vals.get(1).unwrap_or(&CellValue::None))? as i32;
+            let d = to_number(vals.get(2).unwrap_or(&CellValue::None))? as i64;
+            let adj_year = if (0..1900).contains(&y) { 1900 + y } else { y };
+            let total_m = adj_year * 12 + (m - 1);
+            let target_y = total_m.div_euclid(12);
+            let target_m = (total_m.rem_euclid(12) + 1) as u32;
+            let Some(base) = chrono::NaiveDate::from_ymd_opt(target_y, target_m, 1) else {
+                return Ok(error_value("#NUM!"));
+            };
+            let Some(result) = base.checked_add_signed(chrono::Duration::days(d - 1)) else {
+                return Ok(error_value("#NUM!"));
+            };
+            Ok(CellValue::Number(date_to_serial(result)))
+        }
+        "TIME" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let h = to_number(vals.first().unwrap_or(&CellValue::None))?;
+            let m = to_number(vals.get(1).unwrap_or(&CellValue::None))?;
+            let s = to_number(vals.get(2).unwrap_or(&CellValue::None))?;
+            let total_secs = h * 3600.0 + m * 60.0 + s;
+            let frac = (total_secs / 86_400.0).rem_euclid(1.0);
+            Ok(CellValue::Number(frac))
+        }
+        "YEAR" | "MONTH" | "DAY" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let serial = cell_to_serial(vals.first().unwrap_or(&CellValue::None))?;
+            let Some(d) = serial_to_date(serial) else {
+                return Ok(error_value("#NUM!"));
+            };
+            Ok(CellValue::Number(match name {
+                "YEAR" => d.year() as f64,
+                "MONTH" => d.month() as f64,
+                _ => d.day() as f64,
+            }))
+        }
+        "HOUR" | "MINUTE" | "SECOND" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let serial = cell_to_serial(vals.first().unwrap_or(&CellValue::None))?;
+            let frac = serial.rem_euclid(1.0);
+            let total_secs = (frac * 86_400.0).round() as u32 % 86_400;
+            Ok(CellValue::Number(match name {
+                "HOUR" => (total_secs / 3600) as f64,
+                "MINUTE" => ((total_secs % 3600) / 60) as f64,
+                _ => (total_secs % 60) as f64,
+            }))
+        }
+        "WEEKDAY" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let serial = cell_to_serial(vals.first().unwrap_or(&CellValue::None))?;
+            let return_type = match vals.get(1) {
+                Some(v) => to_number(v)? as i32,
+                None => 1,
+            };
+            let Some(d) = serial_to_date(serial) else {
+                return Ok(error_value("#NUM!"));
+            };
+            let num0 = d.weekday().num_days_from_sunday(); // Sun=0..Sat=6
+            let num_mon = d.weekday().num_days_from_monday(); // Mon=0..Sun=6
+            let res = match return_type {
+                1 => (num0 + 1) as f64,
+                2 => (num_mon + 1) as f64,
+                3 => num_mon as f64,
+                11..=17 => {
+                    let start = (return_type - 11) as u32; // 11=Mon(0), ..., 17=Sun(6)
+                    ((num_mon + 7 - start) % 7 + 1) as f64
+                }
+                _ => return Ok(error_value("#NUM!")),
+            };
+            Ok(CellValue::Number(res))
+        }
+        "EOMONTH" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let serial = cell_to_serial(vals.first().unwrap_or(&CellValue::None))?;
+            let months = to_number(vals.get(1).unwrap_or(&CellValue::None))? as i32;
+            let Some(d) = serial_to_date(serial) else {
+                return Ok(error_value("#NUM!"));
+            };
+            let Some(shifted) = add_months_naive(d, months) else {
+                return Ok(error_value("#NUM!"));
+            };
+            let last = days_in_month(shifted.year(), shifted.month());
+            let Some(eom) = chrono::NaiveDate::from_ymd_opt(shifted.year(), shifted.month(), last)
+            else {
+                return Ok(error_value("#NUM!"));
+            };
+            Ok(CellValue::Number(date_to_serial(eom)))
+        }
+        "EDATE" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let serial = cell_to_serial(vals.first().unwrap_or(&CellValue::None))?;
+            let months = to_number(vals.get(1).unwrap_or(&CellValue::None))? as i32;
+            let Some(d) = serial_to_date(serial) else {
+                return Ok(error_value("#NUM!"));
+            };
+            let Some(shifted) = add_months_naive(d, months) else {
+                return Ok(error_value("#NUM!"));
+            };
+            Ok(CellValue::Number(date_to_serial(shifted)))
+        }
+        "DAYS" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let end_s = cell_to_serial(vals.first().unwrap_or(&CellValue::None))?;
+            let start_s = cell_to_serial(vals.get(1).unwrap_or(&CellValue::None))?;
+            Ok(CellValue::Number(end_s.floor() - start_s.floor()))
+        }
+        "DATEDIF" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let start_s = cell_to_serial(vals.first().unwrap_or(&CellValue::None))?;
+            let end_s = cell_to_serial(vals.get(1).unwrap_or(&CellValue::None))?;
+            let unit = as_display(vals.get(2).unwrap_or(&CellValue::None))
+                .trim()
+                .to_uppercase();
+            let (Some(start), Some(end)) = (serial_to_date(start_s), serial_to_date(end_s)) else {
+                return Ok(error_value("#NUM!"));
+            };
+            if start > end {
+                return Ok(error_value("#NUM!"));
+            }
+            let val = match unit.as_str() {
+                "D" => (end - start).num_days() as f64,
+                "Y" => {
+                    let mut years = end.year() - start.year();
+                    if (end.month(), end.day()) < (start.month(), start.day()) {
+                        years -= 1;
+                    }
+                    years as f64
+                }
+                "M" => {
+                    let mut months = (end.year() - start.year()) * 12
+                        + (end.month() as i32 - start.month() as i32);
+                    if end.day() < start.day() {
+                        months -= 1;
+                    }
+                    months as f64
+                }
+                "YM" => {
+                    let mut months = end.month() as i32 - start.month() as i32;
+                    if end.day() < start.day() {
+                        months -= 1;
+                    }
+                    months.rem_euclid(12) as f64
+                }
+                "MD" => {
+                    if end.day() >= start.day() {
+                        (end.day() - start.day()) as f64
+                    } else {
+                        let prev_m = add_months_naive(end, -1).unwrap_or(start);
+                        let dim = days_in_month(prev_m.year(), prev_m.month());
+                        (dim + end.day() - start.day()) as f64
+                    }
+                }
+                "YD" => {
+                    let same_y = chrono::NaiveDate::from_ymd_opt(
+                        end.year(),
+                        start.month(),
+                        start.day().min(days_in_month(end.year(), start.month())),
+                    )
+                    .unwrap_or(start);
+                    let anchor = if same_y > end {
+                        chrono::NaiveDate::from_ymd_opt(
+                            end.year() - 1,
+                            start.month(),
+                            start
+                                .day()
+                                .min(days_in_month(end.year() - 1, start.month())),
+                        )
+                        .unwrap_or(start)
+                    } else {
+                        same_y
+                    };
+                    (end - anchor).num_days() as f64
+                }
+                _ => return Ok(error_value("#NUM!")),
+            };
+            Ok(CellValue::Number(val))
+        }
+        "NETWORKDAYS" => {
+            if arguments.len() < 2 {
+                return Err("NETWORKDAYS() needs start_date and end_date".to_string());
+            }
+            let start_s = cell_to_serial(&eval(&arguments[0], sheet, source)?)?;
+            let end_s = cell_to_serial(&eval(&arguments[1], sheet, source)?)?;
+            let holidays = if arguments.len() >= 3 {
+                collect_holiday_dates(&arguments[2], sheet, source)
+            } else {
+                std::collections::BTreeSet::new()
+            };
+            let (Some(start), Some(end)) = (serial_to_date(start_s), serial_to_date(end_s)) else {
+                return Ok(error_value("#NUM!"));
+            };
+            let (sign, lo, hi) = if start <= end {
+                (1.0, start, end)
+            } else {
+                (-1.0, end, start)
+            };
+            let mut count = 0i64;
+            let mut cur = lo;
+            while cur <= hi {
+                if is_workday(cur, &holidays) {
+                    count += 1;
+                }
+                match cur.succ_opt() {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+            }
+            Ok(CellValue::Number(sign * count as f64))
+        }
+        "WORKDAY" => {
+            if arguments.len() < 2 {
+                return Err("WORKDAY() needs start_date and days".to_string());
+            }
+            let start_s = cell_to_serial(&eval(&arguments[0], sheet, source)?)?;
+            let mut remaining = to_number(&eval(&arguments[1], sheet, source)?)?.trunc() as i64;
+            let holidays = if arguments.len() >= 3 {
+                collect_holiday_dates(&arguments[2], sheet, source)
+            } else {
+                std::collections::BTreeSet::new()
+            };
+            let Some(mut cur) = serial_to_date(start_s) else {
+                return Ok(error_value("#NUM!"));
+            };
+            let forward = remaining >= 0;
+            remaining = remaining.abs();
+            while remaining > 0 {
+                cur = if forward {
+                    cur.succ_opt()
+                } else {
+                    cur.pred_opt()
+                }
+                .ok_or_else(|| "#NUM!".to_string())?;
+                if is_workday(cur, &holidays) {
+                    remaining -= 1;
+                }
+            }
+            Ok(CellValue::Number(date_to_serial(cur)))
+        }
+        "YEARFRAC" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let start_s = cell_to_serial(vals.first().unwrap_or(&CellValue::None))?;
+            let end_s = cell_to_serial(vals.get(1).unwrap_or(&CellValue::None))?;
+            let basis = match vals.get(2) {
+                Some(v) => to_number(v)? as i32,
+                None => 0,
+            };
+            let (Some(mut d1), Some(mut d2)) = (serial_to_date(start_s), serial_to_date(end_s))
+            else {
+                return Ok(error_value("#NUM!"));
+            };
+            if d1 > d2 {
+                std::mem::swap(&mut d1, &mut d2);
+            }
+            let frac = match basis {
+                0 => {
+                    // US 30/360
+                    let (mut y1, mut m1, mut dd1) = (d1.year(), d1.month() as i32, d1.day() as i32);
+                    let (y2, m2, mut dd2) = (d2.year(), d2.month() as i32, d2.day() as i32);
+                    if dd1 == 31 {
+                        dd1 = 30;
+                    }
+                    if dd2 == 31 && dd1 == 30 {
+                        dd2 = 30;
+                    }
+                    let _ = &mut y1;
+                    let _ = &mut m1;
+                    let days = 360 * (y2 - y1) + 30 * (m2 - m1) + (dd2 - dd1);
+                    days as f64 / 360.0
+                }
+                1 => {
+                    // Actual/Actual
+                    let actual_days = (d2 - d1).num_days() as f64;
+                    let avg_year = if d1.year() == d2.year() {
+                        if chrono::NaiveDate::from_ymd_opt(d1.year(), 2, 29).is_some() {
+                            366.0
+                        } else {
+                            365.0
+                        }
+                    } else {
+                        let span = (d2.year() - d1.year() + 1) as f64;
+                        let mut total = 0.0;
+                        for y in d1.year()..=d2.year() {
+                            total += if chrono::NaiveDate::from_ymd_opt(y, 2, 29).is_some() {
+                                366.0
+                            } else {
+                                365.0
+                            };
+                        }
+                        total / span
+                    };
+                    actual_days / avg_year
+                }
+                2 => (d2 - d1).num_days() as f64 / 360.0,
+                3 => (d2 - d1).num_days() as f64 / 365.0,
+                4 => {
+                    // European 30/360
+                    let dd1 = d1.day().min(30) as i32;
+                    let dd2 = d2.day().min(30) as i32;
+                    let days = 360 * (d2.year() - d1.year())
+                        + 30 * (d2.month() as i32 - d1.month() as i32)
+                        + (dd2 - dd1);
+                    days as f64 / 360.0
+                }
+                _ => return Ok(error_value("#NUM!")),
+            };
+            Ok(CellValue::Number(frac))
+        }
+        other => Err(format!("unsupported function {other}()")),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Conditional Stats & SUBTOTAL functions
+// ---------------------------------------------------------------------------------------
+
+fn call_averageif(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 2 {
+        return Err("AVERAGEIF() needs range and criteria".to_string());
+    }
+    let (range_values, _, _) = resolve_range(&arguments[0], sheet, source)?;
+    let crit_val = eval(&arguments[1], sheet, source)?;
+    let (avg_values, _, _) = if arguments.len() >= 3 {
+        resolve_range(&arguments[2], sheet, source)?
+    } else {
+        (range_values.clone(), 1, 1)
+    };
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for (i, val) in range_values.iter().enumerate() {
+        if matches_criteria(val, &crit_val) {
+            if let Some(CellValue::Number(n)) = avg_values.get(i) {
+                sum += n;
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        Ok(error_value("#DIV/0!"))
+    } else {
+        Ok(CellValue::Number(sum / count as f64))
+    }
+}
+
+fn call_averageifs(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 || arguments.len().is_multiple_of(2) {
+        return Err("AVERAGEIFS() needs average_range and criteria pairs".to_string());
+    }
+    let (avg_vals, _, _) = resolve_range(&arguments[0], sheet, source)?;
+    let mut pairs = Vec::new();
+    for pair in arguments[1..].as_chunks::<2>().0 {
+        let (r_vals, _, _) = resolve_range(&pair[0], sheet, source)?;
+        let crit = eval(&pair[1], sheet, source)?;
+        pairs.push((r_vals, crit));
+    }
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for (i, val) in avg_vals.iter().enumerate() {
+        if pairs
+            .iter()
+            .all(|(rv, crit)| rv.get(i).is_some_and(|v| matches_criteria(v, crit)))
+        {
+            if let CellValue::Number(n) = val {
+                sum += n;
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        Ok(error_value("#DIV/0!"))
+    } else {
+        Ok(CellValue::Number(sum / count as f64))
+    }
+}
+
+fn call_maxifs(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 || arguments.len().is_multiple_of(2) {
+        return Err("MAXIFS() needs max_range and criteria pairs".to_string());
+    }
+    let (vals, _, _) = resolve_range(&arguments[0], sheet, source)?;
+    let mut pairs = Vec::new();
+    for pair in arguments[1..].as_chunks::<2>().0 {
+        let (r_vals, _, _) = resolve_range(&pair[0], sheet, source)?;
+        let crit = eval(&pair[1], sheet, source)?;
+        pairs.push((r_vals, crit));
+    }
+    let mut best: Option<f64> = None;
+    for (i, val) in vals.iter().enumerate() {
+        if pairs
+            .iter()
+            .all(|(rv, crit)| rv.get(i).is_some_and(|v| matches_criteria(v, crit)))
+        {
+            if let CellValue::Number(n) = val {
+                best = Some(match best {
+                    Some(b) => b.max(*n),
+                    None => *n,
+                });
+            }
+        }
+    }
+    Ok(CellValue::Number(best.unwrap_or(0.0)))
+}
+
+fn call_minifs(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 || arguments.len().is_multiple_of(2) {
+        return Err("MINIFS() needs min_range and criteria pairs".to_string());
+    }
+    let (vals, _, _) = resolve_range(&arguments[0], sheet, source)?;
+    let mut pairs = Vec::new();
+    for pair in arguments[1..].as_chunks::<2>().0 {
+        let (r_vals, _, _) = resolve_range(&pair[0], sheet, source)?;
+        let crit = eval(&pair[1], sheet, source)?;
+        pairs.push((r_vals, crit));
+    }
+    let mut best: Option<f64> = None;
+    for (i, val) in vals.iter().enumerate() {
+        if pairs
+            .iter()
+            .all(|(rv, crit)| rv.get(i).is_some_and(|v| matches_criteria(v, crit)))
+        {
+            if let CellValue::Number(n) = val {
+                best = Some(match best {
+                    Some(b) => b.min(*n),
+                    None => *n,
+                });
+            }
+        }
+    }
+    Ok(CellValue::Number(best.unwrap_or(0.0)))
+}
+
+fn call_countblank(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.is_empty() {
+        return Err("COUNTBLANK() needs a range".to_string());
+    }
+    let mut blanks = 0usize;
+    for arg in arguments {
+        let (vals, _, _) = resolve_range(arg, sheet, source)?;
+        for v in vals {
+            if matches!(v, CellValue::None) || matches!(&v, CellValue::Text(s) if s.is_empty()) {
+                blanks += 1;
+            }
+        }
+    }
+    Ok(CellValue::Number(blanks as f64))
+}
+
+fn collect_numbers_from_nodes(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<Vec<f64>, Reason> {
+    let mut nums = Vec::new();
+    for arg in arguments {
+        match resolve_range(arg, sheet, source) {
+            Ok((vals, _, _)) => {
+                for v in vals {
+                    if let CellValue::Number(n) = v {
+                        nums.push(n);
+                    }
+                }
+            }
+            Err(_) => {
+                let v = eval(arg, sheet, source)?;
+                if let CellValue::Number(n) = v {
+                    nums.push(n);
+                }
+            }
+        }
+    }
+    Ok(nums)
+}
+
+fn call_rank(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 2 {
+        return Err("RANK() needs number and ref".to_string());
+    }
+    let target = to_number(&eval(&arguments[0], sheet, source)?)?;
+    let (vals, _, _) = resolve_range(&arguments[1], sheet, source)?;
+    let ascending = if arguments.len() >= 3 {
+        to_number(&eval(&arguments[2], sheet, source)?)? != 0.0
+    } else {
+        false
+    };
+    let nums: Vec<f64> = vals
+        .iter()
+        .filter_map(|v| match v {
+            CellValue::Number(n) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    if !nums.iter().any(|n| (n - target).abs() < 1e-12) {
+        return Ok(error_value("#N/A"));
+    }
+    let rank = nums
+        .iter()
+        .filter(|&&n| if ascending { n < target } else { n > target })
+        .count()
+        + 1;
+    Ok(CellValue::Number(rank as f64))
+}
+
+fn call_large_small(
+    name: &str,
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 2 {
+        return Err(format!("{name}() needs array and k"));
+    }
+    let (vals, _, _) = resolve_range(&arguments[0], sheet, source)?;
+    let k = to_number(&eval(&arguments[1], sheet, source)?)? as usize;
+    let mut nums: Vec<f64> = vals
+        .iter()
+        .filter_map(|v| match v {
+            CellValue::Number(n) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    if k == 0 || k > nums.len() {
+        return Ok(error_value("#NUM!"));
+    }
+    if name == "LARGE" {
+        nums.sort_by(|a, b| b.total_cmp(a));
+    } else {
+        nums.sort_by(f64::total_cmp);
+    }
+    Ok(CellValue::Number(nums[k - 1]))
+}
+
+fn variance_of(nums: &[f64], sample: bool) -> Option<f64> {
+    if sample {
+        if nums.len() < 2 {
+            return None;
+        }
+    } else if nums.is_empty() {
+        return None;
+    }
+    let mean = nums.iter().sum::<f64>() / nums.len() as f64;
+    let sum_sq: f64 = nums.iter().map(|n| (n - mean).powi(2)).sum();
+    let denom = if sample {
+        (nums.len() - 1) as f64
+    } else {
+        nums.len() as f64
+    };
+    Some(sum_sq / denom)
+}
+
+fn call_stdev_var(
+    name: &str,
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    let nums = collect_numbers_from_nodes(arguments, sheet, source)?;
+    let sample = name != "STDEV.P";
+    let Some(var) = variance_of(&nums, sample) else {
+        return Ok(error_value("#DIV/0!"));
+    };
+    if name == "VAR.S" {
+        Ok(CellValue::Number(var))
+    } else {
+        Ok(CellValue::Number(var.sqrt()))
+    }
+}
+
+fn call_subtotal(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 2 {
+        return Err("SUBTOTAL() needs function_num and at least one ref".to_string());
+    }
+    let code = to_number(&eval(&arguments[0], sheet, source)?)? as i32;
+    let normalized = if (101..=111).contains(&code) {
+        code - 100
+    } else {
+        code
+    };
+    let refs = &arguments[1..];
+    let nums = collect_numbers_from_nodes(refs, sheet, source)?;
+    match normalized {
+        1 => {
+            if nums.is_empty() {
+                Ok(error_value("#DIV/0!"))
+            } else {
+                Ok(CellValue::Number(
+                    nums.iter().sum::<f64>() / nums.len() as f64,
+                ))
+            }
+        }
+        2 => Ok(CellValue::Number(nums.len() as f64)),
+        3 => {
+            let mut count = 0usize;
+            for arg in refs {
+                if let Ok((vals, _, _)) = resolve_range(arg, sheet, source) {
+                    count += vals
+                        .iter()
+                        .filter(|v| !matches!(v, CellValue::None))
+                        .count();
+                } else if !matches!(eval(arg, sheet, source)?, CellValue::None) {
+                    count += 1;
+                }
+            }
+            Ok(CellValue::Number(count as f64))
+        }
+        4 => Ok(CellValue::Number(
+            nums.into_iter().reduce(f64::max).unwrap_or(0.0),
+        )),
+        5 => Ok(CellValue::Number(
+            nums.into_iter().reduce(f64::min).unwrap_or(0.0),
+        )),
+        6 => Ok(CellValue::Number(nums.into_iter().product::<f64>())),
+        7 => match variance_of(&nums, true) {
+            Some(v) => Ok(CellValue::Number(v.sqrt())),
+            None => Ok(error_value("#DIV/0!")),
+        },
+        8 => match variance_of(&nums, false) {
+            Some(v) => Ok(CellValue::Number(v.sqrt())),
+            None => Ok(error_value("#DIV/0!")),
+        },
+        9 => Ok(CellValue::Number(nums.iter().sum::<f64>())),
+        10 => match variance_of(&nums, true) {
+            Some(v) => Ok(CellValue::Number(v)),
+            None => Ok(error_value("#DIV/0!")),
+        },
+        11 => match variance_of(&nums, false) {
+            Some(v) => Ok(CellValue::Number(v)),
+            None => Ok(error_value("#DIV/0!")),
+        },
+        _ => Ok(error_value("#VALUE!")),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Financial Core functions
+// ---------------------------------------------------------------------------------------
+
+fn call_npv(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 2 {
+        return Err("NPV() needs rate and at least one cash flow".to_string());
+    }
+    let rate = to_number(&eval(&arguments[0], sheet, source)?)?;
+    if (1.0 + rate).abs() < f64::EPSILON {
+        return Ok(error_value("#DIV/0!"));
+    }
+    let flows = collect_numbers_from_nodes(&arguments[1..], sheet, source)?;
+    let mut sum = 0.0;
+    for (i, cf) in flows.iter().enumerate() {
+        sum += cf / (1.0 + rate).powi((i + 1) as i32);
+    }
+    Ok(CellValue::Number(sum))
+}
+
+fn call_xnpv(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 {
+        return Err("XNPV() needs rate, values, and dates".to_string());
+    }
+    let rate = to_number(&eval(&arguments[0], sheet, source)?)?;
+    let (vals, _, _) = resolve_range(&arguments[1], sheet, source)?;
+    let (dates, _, _) = resolve_range(&arguments[2], sheet, source)?;
+    if vals.len() != dates.len() || vals.is_empty() {
+        return Ok(error_value("#NUM!"));
+    }
+    let d0 = cell_to_serial(&dates[0])?;
+    let mut sum = 0.0;
+    for (v, d) in vals.iter().zip(dates.iter()) {
+        let cf = to_number(v)?;
+        let di = cell_to_serial(d)?;
+        sum += cf / (1.0 + rate).powf((di - d0) / 365.0);
+    }
+    Ok(CellValue::Number(sum))
+}
+
+fn call_irr(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.is_empty() {
+        return Err("IRR() needs values".to_string());
+    }
+    let flows = collect_numbers_from_nodes(&arguments[..1], sheet, source)?;
+    if flows.is_empty() || !flows.iter().any(|&v| v > 0.0) || !flows.iter().any(|&v| v < 0.0) {
+        return Ok(error_value("#NUM!"));
+    }
+    let mut rate = if arguments.len() >= 2 {
+        to_number(&eval(&arguments[1], sheet, source)?)?
+    } else {
+        0.1
+    };
+    for _ in 0..200 {
+        let mut npv = 0.0;
+        let mut deriv = 0.0;
+        for (i, &cf) in flows.iter().enumerate() {
+            let t = i as f64;
+            let denom = (1.0 + rate).powf(t);
+            if !denom.is_finite() || denom.abs() < 1e-18 {
+                return Ok(error_value("#NUM!"));
+            }
+            npv += cf / denom;
+            if i > 0 {
+                deriv -= t * cf / (denom * (1.0 + rate));
+            }
+        }
+        if npv.abs() < 1e-10 {
+            return Ok(CellValue::Number(rate));
+        }
+        if deriv.abs() < 1e-14 {
+            return Ok(error_value("#NUM!"));
+        }
+        let next = rate - npv / deriv;
+        if !next.is_finite() || next <= -1.0 {
+            return Ok(error_value("#NUM!"));
+        }
+        rate = next;
+    }
+    Ok(error_value("#NUM!"))
+}
+
+fn call_xirr(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 2 {
+        return Err("XIRR() needs values and dates".to_string());
+    }
+    let (vals, _, _) = resolve_range(&arguments[0], sheet, source)?;
+    let (dates, _, _) = resolve_range(&arguments[1], sheet, source)?;
+    if vals.len() != dates.len() || vals.is_empty() {
+        return Ok(error_value("#NUM!"));
+    }
+    let mut flows = Vec::with_capacity(vals.len());
+    let mut day_offsets = Vec::with_capacity(dates.len());
+    let d0 = cell_to_serial(&dates[0])?;
+    for (v, d) in vals.iter().zip(dates.iter()) {
+        flows.push(to_number(v)?);
+        day_offsets.push((cell_to_serial(d)? - d0) / 365.0);
+    }
+    if !flows.iter().any(|&v| v > 0.0) || !flows.iter().any(|&v| v < 0.0) {
+        return Ok(error_value("#NUM!"));
+    }
+    let mut rate = if arguments.len() >= 3 {
+        to_number(&eval(&arguments[2], sheet, source)?)?
+    } else {
+        0.1
+    };
+    for _ in 0..200 {
+        let mut npv = 0.0;
+        let mut deriv = 0.0;
+        for (&cf, &t) in flows.iter().zip(day_offsets.iter()) {
+            let denom = (1.0 + rate).powf(t);
+            if !denom.is_finite() || denom.abs() < 1e-18 {
+                return Ok(error_value("#NUM!"));
+            }
+            npv += cf / denom;
+            deriv -= t * cf / (denom * (1.0 + rate));
+        }
+        if npv.abs() < 1e-10 {
+            return Ok(CellValue::Number(rate));
+        }
+        if deriv.abs() < 1e-14 {
+            return Ok(error_value("#NUM!"));
+        }
+        let next = rate - npv / deriv;
+        if !next.is_finite() || next <= -1.0 {
+            return Ok(error_value("#NUM!"));
+        }
+        rate = next;
+    }
+    Ok(error_value("#NUM!"))
+}
+
+fn call_pmt(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 {
+        return Err("PMT() needs rate, nper, and pv".to_string());
+    }
+    let rate = to_number(&eval(&arguments[0], sheet, source)?)?;
+    let nper = to_number(&eval(&arguments[1], sheet, source)?)?;
+    let pv = to_number(&eval(&arguments[2], sheet, source)?)?;
+    let fv = if arguments.len() >= 4 {
+        to_number(&eval(&arguments[3], sheet, source)?)?
+    } else {
+        0.0
+    };
+    let pmt_type = if arguments.len() >= 5 {
+        to_number(&eval(&arguments[4], sheet, source)?)?
+    } else {
+        0.0
+    };
+    let pmt = if rate.abs() < 1e-12 {
+        -(pv + fv) / nper
+    } else {
+        let factor = (1.0 + rate).powf(nper);
+        -rate * (pv * factor + fv) / ((1.0 + rate * pmt_type) * (factor - 1.0))
+    };
+    Ok(CellValue::Number(pmt))
+}
+
+fn call_pv(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 {
+        return Err("PV() needs rate, nper, and pmt".to_string());
+    }
+    let rate = to_number(&eval(&arguments[0], sheet, source)?)?;
+    let nper = to_number(&eval(&arguments[1], sheet, source)?)?;
+    let pmt = to_number(&eval(&arguments[2], sheet, source)?)?;
+    let fv = if arguments.len() >= 4 {
+        to_number(&eval(&arguments[3], sheet, source)?)?
+    } else {
+        0.0
+    };
+    let pmt_type = if arguments.len() >= 5 {
+        to_number(&eval(&arguments[4], sheet, source)?)?
+    } else {
+        0.0
+    };
+    let pv = if rate.abs() < 1e-12 {
+        -fv - pmt * nper
+    } else {
+        let factor = (1.0 + rate).powf(nper);
+        (-fv - pmt * (1.0 + rate * pmt_type) * (factor - 1.0) / rate) / factor
+    };
+    Ok(CellValue::Number(pv))
+}
+
+fn call_fv(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 {
+        return Err("FV() needs rate, nper, and pmt".to_string());
+    }
+    let rate = to_number(&eval(&arguments[0], sheet, source)?)?;
+    let nper = to_number(&eval(&arguments[1], sheet, source)?)?;
+    let pmt = to_number(&eval(&arguments[2], sheet, source)?)?;
+    let pv = if arguments.len() >= 4 {
+        to_number(&eval(&arguments[3], sheet, source)?)?
+    } else {
+        0.0
+    };
+    let pmt_type = if arguments.len() >= 5 {
+        to_number(&eval(&arguments[4], sheet, source)?)?
+    } else {
+        0.0
+    };
+    let fv = if rate.abs() < 1e-12 {
+        -pv - pmt * nper
+    } else {
+        let factor = (1.0 + rate).powf(nper);
+        -pv * factor - pmt * (1.0 + rate * pmt_type) * (factor - 1.0) / rate
+    };
+    Ok(CellValue::Number(fv))
+}
+
+fn call_nper(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 {
+        return Err("NPER() needs rate, pmt, and pv".to_string());
+    }
+    let rate = to_number(&eval(&arguments[0], sheet, source)?)?;
+    let pmt = to_number(&eval(&arguments[1], sheet, source)?)?;
+    let pv = to_number(&eval(&arguments[2], sheet, source)?)?;
+    let fv = if arguments.len() >= 4 {
+        to_number(&eval(&arguments[3], sheet, source)?)?
+    } else {
+        0.0
+    };
+    let pmt_type = if arguments.len() >= 5 {
+        to_number(&eval(&arguments[4], sheet, source)?)?
+    } else {
+        0.0
+    };
+    if rate.abs() < 1e-12 {
+        if pmt.abs() < 1e-12 {
+            return Ok(error_value("#NUM!"));
+        }
+        return Ok(CellValue::Number(-(pv + fv) / pmt));
+    }
+    let num = pmt * (1.0 + rate * pmt_type) - fv * rate;
+    let den = pmt * (1.0 + rate * pmt_type) + pv * rate;
+    if den == 0.0 || (num / den) <= 0.0 {
+        return Ok(error_value("#NUM!"));
+    }
+    Ok(CellValue::Number((num / den).ln() / (1.0 + rate).ln()))
+}
+
+fn call_rate(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 {
+        return Err("RATE() needs nper, pmt, and pv".to_string());
+    }
+    let nper = to_number(&eval(&arguments[0], sheet, source)?)?;
+    let pmt = to_number(&eval(&arguments[1], sheet, source)?)?;
+    let pv = to_number(&eval(&arguments[2], sheet, source)?)?;
+    let fv = if arguments.len() >= 4 {
+        to_number(&eval(&arguments[3], sheet, source)?)?
+    } else {
+        0.0
+    };
+    let pmt_type = if arguments.len() >= 5 {
+        to_number(&eval(&arguments[4], sheet, source)?)?
+    } else {
+        0.0
+    };
+    let mut r = if arguments.len() >= 6 {
+        to_number(&eval(&arguments[5], sheet, source)?)?
+    } else {
+        0.1
+    };
+    for _ in 0..200 {
+        let f = if r.abs() < 1e-12 {
+            pv + pmt * nper + fv
+        } else {
+            let y = (1.0 + r).powf(nper);
+            pv * y + pmt * (1.0 + r * pmt_type) * (y - 1.0) / r + fv
+        };
+        if f.abs() < 1e-10 {
+            return Ok(CellValue::Number(r));
+        }
+        let dr = 1e-7;
+        let f2 = {
+            let rr = r + dr;
+            let y = (1.0 + rr).powf(nper);
+            pv * y + pmt * (1.0 + rr * pmt_type) * (y - 1.0) / rr + fv
+        };
+        let deriv = (f2 - f) / dr;
+        if deriv.abs() < 1e-14 {
+            return Ok(error_value("#NUM!"));
+        }
+        let next = r - f / deriv;
+        if !next.is_finite() || next <= -1.0 {
+            return Ok(error_value("#NUM!"));
+        }
+        r = next;
+    }
+    Ok(error_value("#NUM!"))
+}
+
+fn format_text_value(value: &CellValue, format: &str) -> String {
+    let fmt_lower = format.trim().to_ascii_lowercase();
+    if let Ok(serial) = cell_to_serial(value) {
+        if fmt_lower.contains('y')
+            || fmt_lower.contains("mm")
+            || fmt_lower.contains("dd")
+            || fmt_lower.contains("hh")
+            || fmt_lower.contains("ss")
+        {
+            if let Some(date) = serial_to_date(serial) {
+                let frac = serial.rem_euclid(1.0);
+                let total_secs = (frac * 86_400.0).round() as u32 % 86_400;
+                let hh = total_secs / 3600;
+                let mm = (total_secs % 3600) / 60;
+                let ss = total_secs % 60;
+                let month_names = [
+                    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                    "Dec",
+                ];
+                use chrono::Datelike;
+                let m_idx = (date.month() as usize).saturating_sub(1).min(11);
+                let mut out = format.to_string();
+                out = out.replace("YYYY", &format!("{:04}", date.year()));
+                out = out.replace("yyyy", &format!("{:04}", date.year()));
+                out = out.replace("YY", &format!("{:02}", date.year().rem_euclid(100)));
+                out = out.replace("yy", &format!("{:02}", date.year().rem_euclid(100)));
+                out = out.replace("MMM", month_names[m_idx]);
+                out = out.replace("mmm", month_names[m_idx]);
+                out = out.replace("MM", &format!("{:02}", date.month()));
+                out = out.replace("mm", &format!("{:02}", date.month()));
+                out = out.replace("DD", &format!("{:02}", date.day()));
+                out = out.replace("dd", &format!("{:02}", date.day()));
+                out = out.replace("HH", &format!("{hh:02}"));
+                out = out.replace("hh", &format!("{hh:02}"));
+                out = out.replace("SS", &format!("{ss:02}"));
+                out = out.replace("ss", &format!("{ss:02}"));
+                // If format had `hh:mm`, replace minute token when preceded by ':'.
+                if out.contains(':') {
+                    out = out.replace(&format!(":{:02}", date.month()), &format!(":{mm:02}"));
+                }
+                return out;
+            }
+        }
+    }
+    let num = match value {
+        CellValue::Number(n) => Some(*n),
+        CellValue::Text(s) => s.trim().replace(',', "").parse::<f64>().ok(),
+        CellValue::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        CellValue::None => Some(0.0),
+        _ => None,
+    };
+    if let Some(n) = num {
+        if let Some(pct_fmt) = format.trim().strip_suffix('%') {
+            let decimals = pct_fmt
+                .split_once('.')
+                .map(|(_, d)| d.chars().filter(|&c| c == '0' || c == '#').count())
+                .unwrap_or(0);
+            return format!("{:.*}%", decimals, n * 100.0);
+        }
+        let decimals = format
+            .split_once('.')
+            .map(|(_, d)| d.chars().filter(|&c| c == '0').count())
+            .unwrap_or(0);
+        let formatted = format!("{n:.decimals$}");
+        if format.contains(',') {
+            let (int_part, frac_part) = formatted.split_once('.').unwrap_or((&formatted, ""));
+            let (sign, digits) = match int_part.strip_prefix('-') {
+                Some(d) => ("-", d),
+                None => ("", int_part),
+            };
+            let mut grouped = String::new();
+            for (i, ch) in digits.chars().rev().enumerate() {
+                if i > 0 && i % 3 == 0 {
+                    grouped.push(',');
+                }
+                grouped.push(ch);
+            }
+            let grouped: String = grouped.chars().rev().collect();
+            return if frac_part.is_empty() {
+                format!("{sign}{grouped}")
+            } else {
+                format!("{sign}{grouped}.{frac_part}")
+            };
+        }
+        return formatted;
+    }
+    as_display(value)
+}
+
+fn call_text_info_extra(
+    name: &str,
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    match name {
+        "NA" => Ok(error_value("#N/A")),
+        "ISERR" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let v = vals.first().unwrap_or(&CellValue::None);
+            Ok(CellValue::Bool(
+                matches!(v, CellValue::Error(e) if !e.eq_ignore_ascii_case("#N/A")),
+            ))
+        }
+        "ISNONTEXT" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let v = vals.first().unwrap_or(&CellValue::None);
+            Ok(CellValue::Bool(!matches!(v, CellValue::Text(_))))
+        }
+        "ERROR.TYPE" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let v = vals.first().unwrap_or(&CellValue::None);
+            match v {
+                CellValue::Error(e) => match e.to_ascii_uppercase().as_str() {
+                    "#NULL!" => Ok(CellValue::Number(1.0)),
+                    "#DIV/0!" => Ok(CellValue::Number(2.0)),
+                    "#VALUE!" => Ok(CellValue::Number(3.0)),
+                    "#REF!" => Ok(CellValue::Number(4.0)),
+                    "#NAME?" => Ok(CellValue::Number(5.0)),
+                    "#NUM!" => Ok(CellValue::Number(6.0)),
+                    "#N/A" => Ok(CellValue::Number(7.0)),
+                    _ => Ok(error_value("#N/A")),
+                },
+                _ => Ok(error_value("#N/A")),
+            }
+        }
+        "TYPE" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let v = vals.first().unwrap_or(&CellValue::None);
+            Ok(CellValue::Number(match v {
+                CellValue::Number(_)
+                | CellValue::Date(_)
+                | CellValue::DateTime(_)
+                | CellValue::Time(_)
+                | CellValue::Duration(_)
+                | CellValue::None => 1.0,
+                CellValue::Text(_) => 2.0,
+                CellValue::Bool(_) => 4.0,
+                CellValue::Error(_) => 16.0,
+                CellValue::Formula(_) => 2.0,
+            }))
+        }
+        "XOR" => {
+            let mut trues = 0usize;
+            for arg in arguments {
+                if let Ok((vals, _, _)) = resolve_range(arg, sheet, source) {
+                    for v in vals {
+                        if let Some(true) = to_bool(&v)? {
+                            trues += 1;
+                        }
+                    }
+                } else {
+                    let v = eval(arg, sheet, source)?;
+                    if let Some(true) = to_bool(&v)? {
+                        trues += 1;
+                    }
+                }
+            }
+            Ok(CellValue::Bool(trues % 2 == 1))
+        }
+        "EXACT" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let a = as_display(vals.first().unwrap_or(&CellValue::None));
+            let b = as_display(vals.get(1).unwrap_or(&CellValue::None));
+            Ok(CellValue::Bool(a == b))
+        }
+        "CLEAN" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let text = as_display(vals.first().unwrap_or(&CellValue::None));
+            let cleaned: String = text.chars().filter(|&c| (c as u32) >= 32).collect();
+            Ok(CellValue::Text(cleaned))
+        }
+        "CHAR" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let code = to_number(vals.first().unwrap_or(&CellValue::None))? as i64;
+            if !(1..=255).contains(&code) {
+                return Ok(error_value("#VALUE!"));
+            }
+            Ok(CellValue::Text(char::from(code as u8).to_string()))
+        }
+        "CODE" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let text = as_display(vals.first().unwrap_or(&CellValue::None));
+            match text.chars().next() {
+                Some(ch) => Ok(CellValue::Number(ch as u32 as f64)),
+                None => Ok(error_value("#VALUE!")),
+            }
+        }
+        "T" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            match vals.first().unwrap_or(&CellValue::None) {
+                CellValue::Text(s) => Ok(CellValue::Text(s.clone())),
+                CellValue::Error(e) => Ok(CellValue::Error(e.clone())),
+                _ => Ok(CellValue::Text(String::new())),
+            }
+        }
+        "N" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            match vals.first().unwrap_or(&CellValue::None) {
+                CellValue::Number(n) => Ok(CellValue::Number(*n)),
+                CellValue::Bool(b) => Ok(CellValue::Number(if *b { 1.0 } else { 0.0 })),
+                CellValue::Date(d) => Ok(CellValue::Number(date_to_serial(*d))),
+                CellValue::Error(e) => Ok(CellValue::Error(e.clone())),
+                _ => Ok(CellValue::Number(0.0)),
+            }
+        }
+        "NUMBERVALUE" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let raw = as_display(vals.first().unwrap_or(&CellValue::None));
+            let dec = vals
+                .get(1)
+                .map(as_display)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ".".to_string());
+            let grp = vals
+                .get(2)
+                .map(as_display)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ",".to_string());
+            let mut s = raw.trim().replace(&grp, "").replace(&dec, ".");
+            let mut scale = 1.0;
+            while let Some(stripped) = s.strip_suffix('%') {
+                s = stripped.trim().to_string();
+                scale *= 0.01;
+            }
+            match s.parse::<f64>() {
+                Ok(n) => Ok(CellValue::Number(n * scale)),
+                Err(_) => Ok(error_value("#VALUE!")),
+            }
+        }
+        "REPLACE" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let old = as_display(vals.first().unwrap_or(&CellValue::None));
+            let start = to_number(vals.get(1).unwrap_or(&CellValue::None))?;
+            let count = to_number(vals.get(2).unwrap_or(&CellValue::None))?;
+            let new = as_display(vals.get(3).unwrap_or(&CellValue::None));
+            if start < 1.0 || count < 0.0 {
+                return Ok(error_value("#VALUE!"));
+            }
+            let chars: Vec<char> = old.chars().collect();
+            let s = (start as usize).saturating_sub(1).min(chars.len());
+            let e = s.saturating_add(count as usize).min(chars.len());
+            let mut out = String::new();
+            out.extend(&chars[..s]);
+            out.push_str(&new);
+            out.extend(&chars[e..]);
+            Ok(CellValue::Text(out))
+        }
+        "TEXT" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let val = vals.first().unwrap_or(&CellValue::None);
+            let fmt = as_display(vals.get(1).unwrap_or(&CellValue::None));
+            Ok(CellValue::Text(format_text_value(val, &fmt)))
+        }
+        "TEXTJOIN" => {
+            if arguments.len() < 3 {
+                return Err("TEXTJOIN() needs delimiter, ignore_empty, and text".to_string());
+            }
+            let delim = as_display(&eval(&arguments[0], sheet, source)?);
+            let ignore_empty = matches!(to_bool(&eval(&arguments[1], sheet, source)?)?, Some(true));
+            let mut parts = Vec::new();
+            for arg in &arguments[2..] {
+                match resolve_range(arg, sheet, source) {
+                    Ok((vals, _, _)) => {
+                        for v in vals {
+                            let s = as_display(&v);
+                            if !ignore_empty || !s.is_empty() {
+                                parts.push(s);
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let s = as_display(&eval(arg, sheet, source)?);
+                        if !ignore_empty || !s.is_empty() {
+                            parts.push(s);
+                        }
+                    }
+                }
+            }
+            Ok(CellValue::Text(parts.join(&delim)))
+        }
+        "TEXTBEFORE" | "TEXTAFTER" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let text = as_display(vals.first().unwrap_or(&CellValue::None));
+            let delim = as_display(vals.get(1).unwrap_or(&CellValue::None));
+            let instance = match vals.get(2) {
+                Some(v) => to_number(v)? as i32,
+                None => 1,
+            };
+            if delim.is_empty() {
+                return Ok(if name == "TEXTBEFORE" {
+                    CellValue::Text(String::new())
+                } else {
+                    CellValue::Text(text)
+                });
+            }
+            let matches: Vec<usize> = text.match_indices(&delim).map(|(i, _)| i).collect();
+            let idx_opt = if instance > 0 {
+                matches.get((instance - 1) as usize).copied()
+            } else if instance < 0 {
+                let rev = (-instance) as usize;
+                matches.len().checked_sub(rev).map(|i| matches[i])
+            } else {
+                return Ok(error_value("#VALUE!"));
+            };
+            match idx_opt {
+                Some(pos) => {
+                    if name == "TEXTBEFORE" {
+                        Ok(CellValue::Text(text[..pos].to_string()))
+                    } else {
+                        Ok(CellValue::Text(text[pos + delim.len()..].to_string()))
+                    }
+                }
+                None => Ok(error_value("#N/A")),
+            }
+        }
+        "TEXTSPLIT" => {
+            let vals = argument_values(arguments, sheet, source)?;
+            let text = as_display(vals.first().unwrap_or(&CellValue::None));
+            let delim = as_display(vals.get(1).unwrap_or(&CellValue::None));
+            // Scalar fallback returns the first segment (spill engine not yet present).
+            let first = if delim.is_empty() {
+                text
+            } else {
+                text.split(&delim).next().unwrap_or("").to_string()
+            };
+            Ok(CellValue::Text(first))
+        }
+        other => Err(format!("unsupported function {other}()")),
+    }
+}
+
+/// Evaluates a dynamic array formula and returns its full `(values, cols, rows)` matrix
+/// in row-major order.
+///
+/// For non-array formulas, returns a `1x1` matrix holding the scalar result from [`evaluate`].
+pub fn evaluate_array(
+    formula: &str,
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<(Vec<CellValue>, usize, usize), String> {
+    let expression = formula.trim().trim_start_matches('=');
+    let tokens = tokenize(expression).map_err(|reason| format!("cannot parse: {reason}"))?;
+    let mut parser = Parser {
+        tokens,
+        position: 0,
+    };
+    let node = parser
+        .parse_expression()
+        .ok_or_else(|| "cannot parse: unexpected end of formula".to_string())?;
+    if !parser.at_end() {
+        return Err("cannot parse: trailing text after the formula".to_string());
+    }
+    if let Node::Function(ref name, ref arguments) = node {
+        if matches!(
+            name.as_str(),
+            "SEQUENCE"
+                | "UNIQUE"
+                | "SORT"
+                | "FILTER"
+                | "TAKE"
+                | "DROP"
+                | "VSTACK"
+                | "HSTACK"
+                | "TOCOL"
+                | "TOROW"
+                | "CHOOSEROWS"
+                | "CHOOSECOLS"
+                | "TRANSPOSE"
+        ) {
+            return eval_dynamic_array(name, arguments, sheet, source);
+        }
+    }
+    let scalar = eval(&node, sheet, source)?;
+    Ok((vec![scalar], 1, 1))
+}
+
+fn eval_dynamic_array(
+    name: &str,
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<(Vec<CellValue>, usize, usize), Reason> {
+    let resolve_matrix =
+        |node: &Node| -> std::result::Result<(Vec<CellValue>, usize, usize), Reason> {
+            if let Node::Function(ref inner_name, ref inner_args) = node {
+                if matches!(
+                    inner_name.as_str(),
+                    "SEQUENCE"
+                        | "UNIQUE"
+                        | "SORT"
+                        | "FILTER"
+                        | "TAKE"
+                        | "DROP"
+                        | "VSTACK"
+                        | "HSTACK"
+                        | "TOCOL"
+                        | "TOROW"
+                        | "CHOOSEROWS"
+                        | "CHOOSECOLS"
+                        | "TRANSPOSE"
+                ) {
+                    return eval_dynamic_array(inner_name, inner_args, sheet, source);
+                }
+            }
+            resolve_range(node, sheet, source)
+        };
+
+    match name {
+        "SEQUENCE" => {
+            if arguments.is_empty() {
+                return Err("SEQUENCE() needs rows".to_string());
+            }
+            let rows = to_number(&eval(&arguments[0], sheet, source)?)?.max(0.0) as usize;
+            let cols = if arguments.len() >= 2 {
+                to_number(&eval(&arguments[1], sheet, source)?)?.max(0.0) as usize
+            } else {
+                1
+            };
+            let start = if arguments.len() >= 3 {
+                to_number(&eval(&arguments[2], sheet, source)?)?
+            } else {
+                1.0
+            };
+            let step = if arguments.len() >= 4 {
+                to_number(&eval(&arguments[3], sheet, source)?)?
+            } else {
+                1.0
+            };
+            if rows == 0 || cols == 0 {
+                return Ok((vec![error_value("#CALC!")], 1, 1));
+            }
+            let total = rows.saturating_mul(cols).min(100_000);
+            let vals: Vec<CellValue> = (0..total)
+                .map(|i| CellValue::Number(start + step * i as f64))
+                .collect();
+            Ok((vals, cols, rows))
+        }
+        "TRANSPOSE" => {
+            if arguments.is_empty() {
+                return Err("TRANSPOSE() needs an array".to_string());
+            }
+            let (vals, cols, rows) = resolve_matrix(&arguments[0])?;
+            let mut out = vec![CellValue::None; cols * rows];
+            for r in 0..rows {
+                for c in 0..cols {
+                    out[c * rows + r] = vals.get(r * cols + c).cloned().unwrap_or(CellValue::None);
+                }
+            }
+            Ok((out, rows, cols))
+        }
+        "TOCOL" | "TOROW" => {
+            if arguments.is_empty() {
+                return Err(format!("{name}() needs an array"));
+            }
+            let (vals, _, _) = resolve_matrix(&arguments[0])?;
+            let len = vals.len();
+            if name == "TOCOL" {
+                Ok((vals, 1, len))
+            } else {
+                Ok((vals, len, 1))
+            }
+        }
+        "UNIQUE" => {
+            if arguments.is_empty() {
+                return Err("UNIQUE() needs an array".to_string());
+            }
+            let (vals, cols, rows) = resolve_matrix(&arguments[0])?;
+            let mut seen: Vec<Vec<CellValue>> = Vec::new();
+            let mut out = Vec::new();
+            for r in 0..rows {
+                let row: Vec<CellValue> = (0..cols)
+                    .map(|c| vals.get(r * cols + c).cloned().unwrap_or(CellValue::None))
+                    .collect();
+                let dup = seen.iter().any(|prev| {
+                    prev.len() == row.len()
+                        && prev.iter().zip(row.iter()).all(|(a, b)| values_equal(a, b))
+                });
+                if !dup {
+                    seen.push(row.clone());
+                    out.extend(row);
+                }
+            }
+            let out_rows = seen.len();
+            Ok((out, cols, out_rows))
+        }
+        "SORT" => {
+            if arguments.is_empty() {
+                return Err("SORT() needs an array".to_string());
+            }
+            let (vals, cols, rows) = resolve_matrix(&arguments[0])?;
+            let sort_idx = if arguments.len() >= 2 {
+                (to_number(&eval(&arguments[1], sheet, source)?)? as usize)
+                    .saturating_sub(1)
+                    .min(cols.saturating_sub(1))
+            } else {
+                0
+            };
+            let order = if arguments.len() >= 3 {
+                to_number(&eval(&arguments[2], sheet, source)?)? as i32
+            } else {
+                1
+            };
+            let mut row_vecs: Vec<Vec<CellValue>> = (0..rows)
+                .map(|r| {
+                    (0..cols)
+                        .map(|c| vals.get(r * cols + c).cloned().unwrap_or(CellValue::None))
+                        .collect()
+                })
+                .collect();
+            row_vecs.sort_by(|ra, rb| {
+                let a = &ra[sort_idx];
+                let b = &rb[sort_idx];
+                let cmp = match (a, b) {
+                    (CellValue::Number(x), CellValue::Number(y)) => x.total_cmp(y),
+                    (CellValue::Bool(x), CellValue::Bool(y)) => x.cmp(y),
+                    _ => as_display(a)
+                        .to_lowercase()
+                        .cmp(&as_display(b).to_lowercase()),
+                };
+                if order < 0 {
+                    cmp.reverse()
+                } else {
+                    cmp
+                }
+            });
+            let out: Vec<CellValue> = row_vecs.into_iter().flatten().collect();
+            Ok((out, cols, rows))
+        }
+        "FILTER" => {
+            if arguments.len() < 2 {
+                return Err("FILTER() needs array and include".to_string());
+            }
+            let (vals, cols, rows) = resolve_matrix(&arguments[0])?;
+            let (inc_vals, _, _) = resolve_matrix(&arguments[1])?;
+            let mut out = Vec::new();
+            let mut kept = 0usize;
+            for r in 0..rows {
+                let keep = inc_vals
+                    .get(r)
+                    .and_then(|v| to_bool(v).ok().flatten())
+                    .unwrap_or(false);
+                if keep {
+                    kept += 1;
+                    for c in 0..cols {
+                        out.push(vals.get(r * cols + c).cloned().unwrap_or(CellValue::None));
+                    }
+                }
+            }
+            if kept == 0 {
+                let fallback = if arguments.len() >= 3 {
+                    eval(&arguments[2], sheet, source)?
+                } else {
+                    error_value("#CALC!")
+                };
+                return Ok((vec![fallback], 1, 1));
+            }
+            Ok((out, cols, kept))
+        }
+        "TAKE" | "DROP" => {
+            if arguments.len() < 2 {
+                return Err(format!("{name}() needs array and rows"));
+            }
+            let (vals, cols, rows) = resolve_matrix(&arguments[0])?;
+            let n = to_number(&eval(&arguments[1], sheet, source)?)? as isize;
+            let row_vecs: Vec<Vec<CellValue>> = (0..rows)
+                .map(|r| {
+                    (0..cols)
+                        .map(|c| vals.get(r * cols + c).cloned().unwrap_or(CellValue::None))
+                        .collect()
+                })
+                .collect();
+            let selected: Vec<Vec<CellValue>> = if name == "TAKE" {
+                if n >= 0 {
+                    row_vecs.into_iter().take(n as usize).collect()
+                } else {
+                    let k = (-n) as usize;
+                    let start = rows.saturating_sub(k);
+                    row_vecs.into_iter().skip(start).collect()
+                }
+            } else if n >= 0 {
+                row_vecs.into_iter().skip(n as usize).collect()
+            } else {
+                let k = (-n) as usize;
+                let keep = rows.saturating_sub(k);
+                row_vecs.into_iter().take(keep).collect()
+            };
+            let out_rows = selected.len();
+            if out_rows == 0 {
+                return Ok((vec![error_value("#CALC!")], 1, 1));
+            }
+            Ok((selected.into_iter().flatten().collect(), cols, out_rows))
+        }
+        "VSTACK" => {
+            if arguments.is_empty() {
+                return Err("VSTACK() needs at least 1 array".to_string());
+            }
+            let mut matrices = Vec::new();
+            let mut max_cols = 0usize;
+            for arg in arguments {
+                let m = resolve_matrix(arg)?;
+                max_cols = max_cols.max(m.1);
+                matrices.push(m);
+            }
+            let mut out = Vec::new();
+            let mut total_rows = 0usize;
+            for (vals, cols, rows) in matrices {
+                for r in 0..rows {
+                    for c in 0..max_cols {
+                        if c < cols {
+                            out.push(vals.get(r * cols + c).cloned().unwrap_or(CellValue::None));
+                        } else {
+                            out.push(error_value("#N/A"));
+                        }
+                    }
+                    total_rows += 1;
+                }
+            }
+            Ok((out, max_cols, total_rows))
+        }
+        "HSTACK" => {
+            if arguments.is_empty() {
+                return Err("HSTACK() needs at least 1 array".to_string());
+            }
+            let mut matrices = Vec::new();
+            let mut max_rows = 0usize;
+            let mut total_cols = 0usize;
+            for arg in arguments {
+                let m = resolve_matrix(arg)?;
+                max_rows = max_rows.max(m.2);
+                total_cols += m.1;
+                matrices.push(m);
+            }
+            let mut out = Vec::with_capacity(max_rows * total_cols);
+            for r in 0..max_rows {
+                for (vals, cols, rows) in &matrices {
+                    for c in 0..*cols {
+                        if r < *rows {
+                            out.push(vals.get(r * cols + c).cloned().unwrap_or(CellValue::None));
+                        } else {
+                            out.push(error_value("#N/A"));
+                        }
+                    }
+                }
+            }
+            Ok((out, total_cols, max_rows))
+        }
+        "CHOOSEROWS" | "CHOOSECOLS" => {
+            if arguments.len() < 2 {
+                return Err(format!("{name}() needs array and indices"));
+            }
+            let (vals, cols, rows) = resolve_matrix(&arguments[0])?;
+            let mut indices = Vec::new();
+            for arg in &arguments[1..] {
+                let idx = to_number(&eval(arg, sheet, source)?)? as isize;
+                indices.push(idx);
+            }
+            if name == "CHOOSEROWS" {
+                let mut out = Vec::new();
+                for idx in &indices {
+                    let r_opt = if *idx > 0 {
+                        Some((*idx - 1) as usize)
+                    } else if *idx < 0 {
+                        rows.checked_sub((-*idx) as usize)
+                    } else {
+                        None
+                    };
+                    let Some(r) = r_opt.filter(|&r| r < rows) else {
+                        return Ok((vec![error_value("#VALUE!")], 1, 1));
+                    };
+                    for c in 0..cols {
+                        out.push(vals.get(r * cols + c).cloned().unwrap_or(CellValue::None));
+                    }
+                }
+                Ok((out, cols, indices.len()))
+            } else {
+                let mut out = Vec::new();
+                for r in 0..rows {
+                    for idx in &indices {
+                        let c_opt = if *idx > 0 {
+                            Some((*idx - 1) as usize)
+                        } else if *idx < 0 {
+                            cols.checked_sub((-*idx) as usize)
+                        } else {
+                            None
+                        };
+                        let Some(c) = c_opt.filter(|&c| c < cols) else {
+                            return Ok((vec![error_value("#VALUE!")], 1, 1));
+                        };
+                        out.push(vals.get(r * cols + c).cloned().unwrap_or(CellValue::None));
+                    }
+                }
+                Ok((out, indices.len(), rows))
+            }
+        }
+        other => Err(format!("unsupported function {other}()")),
+    }
+}
+
+struct LetEnv<'a> {
+    inner: &'a dyn ValueSource,
+    bindings: std::collections::BTreeMap<String, CellValue>,
+}
+
+impl ValueSource for LetEnv<'_> {
+    fn cell(&self, sheet: &str, coordinate: &str) -> CellValue {
+        if sheet == "__LET__" {
+            return self
+                .bindings
+                .get(&coordinate.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or(CellValue::None);
+        }
+        self.inner.cell(sheet, coordinate)
+    }
+
+    fn max_row(&self, sheet: &str) -> Option<u32> {
+        self.inner.max_row(sheet)
+    }
+
+    fn resolve_name(&self, name: &str) -> Option<(String, String)> {
+        if self.bindings.contains_key(&name.to_ascii_lowercase()) {
+            return Some(("__LET__".to_string(), name.to_ascii_lowercase()));
+        }
+        self.inner.resolve_name(name)
+    }
+
+    fn resolve_table_column(&self, table: &str, column: &str) -> Option<(String, String)> {
+        self.inner.resolve_table_column(table, column)
+    }
+}
+
+fn call_let(
+    arguments: &[Node],
+    sheet: &str,
+    source: &dyn ValueSource,
+) -> std::result::Result<CellValue, Reason> {
+    if arguments.len() < 3 || arguments.len().is_multiple_of(2) {
+        return Err("LET() needs name/value pairs followed by a calculation".to_string());
+    }
+    let mut bindings = std::collections::BTreeMap::new();
+    for pair in arguments[..arguments.len() - 1].as_chunks::<2>().0 {
+        let Node::Reference(None, ref var_name) = pair[0] else {
+            return Err("LET() binding name must be an identifier".to_string());
+        };
+        let env = LetEnv {
+            inner: source,
+            bindings: bindings.clone(),
+        };
+        let val = eval(&pair[1], sheet, &env)?;
+        bindings.insert(var_name.to_ascii_lowercase(), val);
+    }
+    let body = &arguments[arguments.len() - 1];
+    let bound = LetEnv {
+        inner: source,
+        bindings,
+    };
+    eval(body, sheet, &bound)
+}
+
 fn call_sumif(
     arguments: &[Node],
     sheet: &str,
@@ -2468,7 +4505,7 @@ mod tests {
                 "{name} is listed but the dispatcher refuses it"
             );
         }
-        assert_eq!(SUPPORTED_FUNCTIONS.len(), 68, "the list grew or shrank");
+        assert_eq!(SUPPORTED_FUNCTIONS.len(), 142, "the list grew or shrank");
     }
 
     #[test]
@@ -2847,6 +4884,247 @@ mod tests {
         assert_eq!(
             report.reasons(),
             vec![("unsupported function VLOOKUP()".to_string(), 2)]
+        );
+    }
+
+    #[test]
+    fn date_and_time_functions_evaluate_accurately() {
+        let source = Map::new();
+        assert_eq!(number("=YEAR(DATE(2024, 3, 15))"), 2024.0);
+        assert_eq!(number("=MONTH(DATE(2024, 3, 15))"), 3.0);
+        assert_eq!(number("=DAY(DATE(2024, 3, 15))"), 15.0);
+        assert_eq!(
+            number("=DAY(EOMONTH(DATE(2024, 2, 5), 0))"),
+            29.0,
+            "2024 is a leap year"
+        );
+        assert_eq!(number("=DAYS(DATE(2024, 1, 31), DATE(2024, 1, 1))"), 30.0);
+        assert_eq!(
+            number("=DATEDIF(DATE(2020, 1, 15), DATE(2024, 3, 20), \"Y\")"),
+            4.0
+        );
+        assert_eq!(
+            number("=DATEDIF(DATE(2020, 1, 15), DATE(2024, 3, 20), \"YM\")"),
+            2.0
+        );
+        assert_eq!(
+            number("=NETWORKDAYS(DATE(2024, 1, 1), DATE(2024, 1, 7))"),
+            5.0
+        );
+        let res = evaluate(
+            "=YEARFRAC(DATE(2024, 1, 1), DATE(2024, 7, 1), 0)",
+            "Sheet1",
+            &source,
+        )
+        .unwrap();
+        assert_eq!(res, CellValue::Number(0.5));
+    }
+
+    #[test]
+    fn conditional_stats_and_subtotal_evaluate_accurately() {
+        let mut source = Map::new();
+        source.set("A1", CellValue::Text("North".into()));
+        source.set("B1", CellValue::Number(10.0));
+        source.set("A2", CellValue::Text("North".into()));
+        source.set("B2", CellValue::Number(30.0));
+        source.set("A3", CellValue::Text("South".into()));
+        source.set("B3", CellValue::Number(20.0));
+        source.set("B4", CellValue::None);
+
+        assert_eq!(
+            evaluate("=AVERAGEIF(A1:A3, \"North\", B1:B3)", "Sheet1", &source).unwrap(),
+            CellValue::Number(20.0)
+        );
+        assert_eq!(
+            evaluate("=MAXIFS(B1:B3, A1:A3, \"North\")", "Sheet1", &source).unwrap(),
+            CellValue::Number(30.0)
+        );
+        assert_eq!(
+            evaluate("=MINIFS(B1:B3, A1:A3, \"North\")", "Sheet1", &source).unwrap(),
+            CellValue::Number(10.0)
+        );
+        assert_eq!(
+            evaluate("=COUNTBLANK(B1:B4)", "Sheet1", &source).unwrap(),
+            CellValue::Number(1.0)
+        );
+        assert_eq!(
+            evaluate("=RANK(20, B1:B3)", "Sheet1", &source).unwrap(),
+            CellValue::Number(2.0)
+        );
+        assert_eq!(
+            evaluate("=LARGE(B1:B3, 1)", "Sheet1", &source).unwrap(),
+            CellValue::Number(30.0)
+        );
+        assert_eq!(
+            evaluate("=SMALL(B1:B3, 1)", "Sheet1", &source).unwrap(),
+            CellValue::Number(10.0)
+        );
+        assert_eq!(
+            evaluate("=SUBTOTAL(9, B1:B3)", "Sheet1", &source).unwrap(),
+            CellValue::Number(60.0)
+        );
+        assert_eq!(
+            evaluate("=SUBTOTAL(101, B1:B3)", "Sheet1", &source).unwrap(),
+            CellValue::Number(20.0)
+        );
+    }
+
+    #[test]
+    fn financial_functions_evaluate_accurately() {
+        let mut source = Map::new();
+        source.set("A1", CellValue::Number(-1000.0));
+        source.set("A2", CellValue::Number(300.0));
+        source.set("A3", CellValue::Number(420.0));
+        source.set("A4", CellValue::Number(680.0));
+
+        let pmt = number("=PMT(0.05/12, 12, 1000)");
+        assert!((pmt - -85.6074817884674).abs() < 1e-6, "pmt={pmt}");
+
+        let pv = number("=PV(0.05/12, 12, -85.6074817884674)");
+        assert!((pv - 1000.0).abs() < 1e-4, "pv={pv}");
+
+        let fv = number("=FV(0.05, 10, 0, -1000)");
+        assert!((fv - 1628.894626777442).abs() < 1e-6, "fv={fv}");
+
+        let npv = evaluate("=NPV(0.1, A2:A4)", "Sheet1", &source).unwrap();
+        if let CellValue::Number(n) = npv {
+            assert!((n - 1130.7287753568745).abs() < 1e-6, "npv={n}");
+        } else {
+            panic!("expected number, got {npv:?}");
+        }
+
+        let irr = evaluate("=IRR(A1:A4)", "Sheet1", &source).unwrap();
+        if let CellValue::Number(r) = irr {
+            assert!((r - 0.1634056).abs() < 1e-4, "irr={r}");
+        } else {
+            panic!("expected number, got {irr:?}");
+        }
+    }
+
+    #[test]
+    fn text_and_info_extra_functions_evaluate_accurately() {
+        let mut source = Map::new();
+        source.set("A1", CellValue::Text("alpha".into()));
+        source.set("A2", CellValue::None);
+        source.set("A3", CellValue::Text("beta".into()));
+
+        assert_eq!(
+            evaluate("=TEXT(1234.5, \"#,##0.00\")", "Sheet1", &source).unwrap(),
+            CellValue::Text("1,234.50".into())
+        );
+        assert_eq!(
+            evaluate("=TEXT(0.256, \"0.0%\")", "Sheet1", &source).unwrap(),
+            CellValue::Text("25.6%".into())
+        );
+        assert_eq!(
+            evaluate("=TEXT(DATE(2024, 3, 5), \"yyyy-mm-dd\")", "Sheet1", &source).unwrap(),
+            CellValue::Text("2024-03-05".into())
+        );
+        assert_eq!(
+            evaluate("=TEXTJOIN(\", \", TRUE, A1:A3)", "Sheet1", &source).unwrap(),
+            CellValue::Text("alpha, beta".into())
+        );
+        assert_eq!(
+            evaluate("=TEXTBEFORE(\"a-b-c\", \"-\", 2)", "Sheet1", &source).unwrap(),
+            CellValue::Text("a-b".into())
+        );
+        assert_eq!(
+            evaluate("=TEXTAFTER(\"a-b-c\", \"-\", -1)", "Sheet1", &source).unwrap(),
+            CellValue::Text("c".into())
+        );
+        assert_eq!(
+            evaluate("=EXACT(\"Hi\", \"hi\")", "Sheet1", &source).unwrap(),
+            CellValue::Bool(false)
+        );
+        assert_eq!(
+            evaluate("=REPLACE(\"abcdef\", 2, 3, \"XY\")", "Sheet1", &source).unwrap(),
+            CellValue::Text("aXYef".into())
+        );
+        assert_eq!(
+            evaluate(
+                "=NUMBERVALUE(\"1.234,56\", \",\", \".\")",
+                "Sheet1",
+                &source
+            )
+            .unwrap(),
+            CellValue::Number(1234.56)
+        );
+        assert_eq!(
+            evaluate("=ISERR(NA())", "Sheet1", &source).unwrap(),
+            CellValue::Bool(false)
+        );
+        assert_eq!(
+            evaluate("=ISNONTEXT(123)", "Sheet1", &source).unwrap(),
+            CellValue::Bool(true)
+        );
+        assert_eq!(
+            evaluate("=ERROR.TYPE(NA())", "Sheet1", &source).unwrap(),
+            CellValue::Number(7.0)
+        );
+        assert_eq!(
+            evaluate("=XOR(TRUE, FALSE, FALSE)", "Sheet1", &source).unwrap(),
+            CellValue::Bool(true)
+        );
+        assert_eq!(
+            evaluate("=TYPE(\"hello\")", "Sheet1", &source).unwrap(),
+            CellValue::Number(2.0)
+        );
+    }
+
+    #[test]
+    fn dynamic_array_functions_evaluate_accurately() {
+        let mut source = Map::new();
+        source.set("A1", CellValue::Number(30.0));
+        source.set("A2", CellValue::Number(10.0));
+        source.set("A3", CellValue::Number(20.0));
+        source.set("A4", CellValue::Number(10.0));
+
+        let (seq, c, r) = evaluate_array("=SEQUENCE(2, 3, 10, 5)", "Sheet1", &source).unwrap();
+        assert_eq!((c, r), (3, 2));
+        assert_eq!(
+            seq,
+            vec![
+                CellValue::Number(10.0),
+                CellValue::Number(15.0),
+                CellValue::Number(20.0),
+                CellValue::Number(25.0),
+                CellValue::Number(30.0),
+                CellValue::Number(35.0),
+            ]
+        );
+
+        let (uniq, c, r) = evaluate_array("=UNIQUE(A1:A4)", "Sheet1", &source).unwrap();
+        assert_eq!((c, r), (1, 3));
+        assert_eq!(
+            uniq,
+            vec![
+                CellValue::Number(30.0),
+                CellValue::Number(10.0),
+                CellValue::Number(20.0),
+            ]
+        );
+
+        let (sorted, c, r) = evaluate_array("=SORT(A1:A4)", "Sheet1", &source).unwrap();
+        assert_eq!((c, r), (1, 4));
+        assert_eq!(
+            sorted,
+            vec![
+                CellValue::Number(10.0),
+                CellValue::Number(10.0),
+                CellValue::Number(20.0),
+                CellValue::Number(30.0),
+            ]
+        );
+
+        let (taken, _, _) = evaluate_array("=TAKE(SORT(A1:A4), -2)", "Sheet1", &source).unwrap();
+        assert_eq!(
+            taken,
+            vec![CellValue::Number(20.0), CellValue::Number(30.0)]
+        );
+
+        assert_eq!(
+            evaluate("=LET(x, 2, y, x + 3, y * 10)", "Sheet1", &source).unwrap(),
+            CellValue::Number(50.0)
         );
     }
 }

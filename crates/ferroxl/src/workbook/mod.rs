@@ -549,6 +549,50 @@ impl Workbook {
             .enumerate()
             .map(|(at, sheet)| (sheet.title.clone(), at))
             .collect();
+        let names: BTreeMap<String, (String, String)> = self
+            .named_ranges
+            .iter()
+            .filter_map(|def| match def {
+                crate::namedrange::DefinedName::Range(nr) => {
+                    let (sheet_idx, range) = nr.destinations.first()?;
+                    let title = self.worksheets.get(*sheet_idx)?.title.clone();
+                    Some((nr.name.to_ascii_lowercase(), (title, range.clone())))
+                }
+                crate::namedrange::DefinedName::Value(_) => None,
+            })
+            .collect();
+        let mut table_cols: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+        for sheet in &self.worksheets {
+            let title = sheet.title.clone();
+            for table in sheet.tables.iter() {
+                let Some(ref tbl_name) = table.name else {
+                    continue;
+                };
+                let Ok(parsed) = crate::worksheet::cell_range::CellRange::parse(&table.reference)
+                else {
+                    continue;
+                };
+                let (min_col, min_row, _max_col, max_row) = parsed.bounds();
+                let hdr = table.header_row_count.unwrap_or(1);
+                let tot = table.totals_row_count.unwrap_or(0);
+                let data_start = min_row + hdr;
+                let data_end = max_row.saturating_sub(tot);
+                if data_start > data_end {
+                    continue;
+                }
+                for (offset, col) in table.columns.iter().enumerate() {
+                    if let Ok(col_letter) =
+                        crate::cell::utils::get_column_letter(min_col + offset as u32)
+                    {
+                        let range = format!("{col_letter}{data_start}:{col_letter}{data_end}");
+                        table_cols.insert(
+                            (tbl_name.to_ascii_lowercase(), col.name.to_ascii_lowercase()),
+                            (title.clone(), range),
+                        );
+                    }
+                }
+            }
+        }
         let mut snapshot: Vec<BTreeMap<String, CellValue>> = self
             .worksheets
             .iter()
@@ -668,6 +712,8 @@ impl Workbook {
             let source = Snapshot {
                 values: &snapshot,
                 titles: &index,
+                names: &names,
+                table_cols: &table_cols,
             };
             match crate::formula::eval::evaluate(formula, title, &source) {
                 Ok(value) => {
@@ -913,6 +959,8 @@ impl Workbook {
 struct Snapshot<'a> {
     values: &'a [BTreeMap<String, CellValue>],
     titles: &'a BTreeMap<String, usize>,
+    names: &'a BTreeMap<String, (String, String)>,
+    table_cols: &'a BTreeMap<(String, String), (String, String)>,
 }
 
 impl ValueSource for Snapshot<'_> {
@@ -927,6 +975,16 @@ impl ValueSource for Snapshot<'_> {
             .and_then(|cells| cells.get(coordinate))
             .cloned()
             .unwrap_or(CellValue::None)
+    }
+
+    fn resolve_name(&self, name: &str) -> Option<(String, String)> {
+        self.names.get(&name.to_ascii_lowercase()).cloned()
+    }
+
+    fn resolve_table_column(&self, table: &str, column: &str) -> Option<(String, String)> {
+        self.table_cols
+            .get(&(table.to_ascii_lowercase(), column.to_ascii_lowercase()))
+            .cloned()
     }
 
     fn max_row(&self, sheet: &str) -> Option<u32> {

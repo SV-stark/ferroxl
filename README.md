@@ -61,7 +61,7 @@ crates/
 
 ```toml
 [dependencies]
-ferroxl = "0.3.0"
+ferroxl = "0.4.0"
 ```
 
 Both crates are on crates.io — the [library](https://crates.io/crates/ferroxl) and the
@@ -95,7 +95,7 @@ The MCP server adds only `serde_json`, `chrono` and `thiserror`.
 ```console
 $ git clone https://github.com/SV-stark/ferroxl
 $ cd ferroxl
-$ cargo test --workspace        # 790 tests
+$ cargo test --workspace        # 795 tests
 $ cargo run --example build_and_read
 wrote orders.xlsx
 sheets: ["Sheet1", "Orders"]
@@ -132,7 +132,7 @@ read and edit workbooks instead of guessing at them.
 
 ```console
 $ cargo run -p ferroxl-mcp -- --help
-ferroxl-mcp 0.3.0 — a Model Context Protocol server for Excel workbooks
+ferroxl-mcp 0.4.0 — a Model Context Protocol server for Excel workbooks
 
 USAGE:
     ferroxl-mcp [--root <directory>]
@@ -246,7 +246,7 @@ assert_eq!(workbook.active_sheet().unwrap().cached_value("A3"), Some(&CellValue:
 
 It covers the operators, aggregates, `IF`/`IFERROR`, `AND`/`OR`/`NOT`, text functions,
 lookups (`INDEX`, `MATCH`, `VLOOKUP`, `XLOOKUP`), conditional aggregates (`SUMIF`, `COUNTIF`),
-`CHOOSE`, and type inspection (`ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`) — 68 functions in all,
+`CHOOSE`, and type inspection (`ISBLANK`, `ISNUMBER`, `ISTEXT`, `ISERROR`) — 142 functions in all,
 and `formula::supports("WEBSERVICE")` answers whether a name is handled without calling it and
 getting a wrong answer. A formula it cannot evaluate gets **no** cached value and appears in
 `Recalculation::unresolved` with the reason. `calcPr/@fullCalcOnLoad` is set, so Excel
@@ -498,7 +498,7 @@ a tool that silently drops an argument is worse than one that refuses.
 
 ```console
 $ cargo build --workspace                  # build
-$ cargo test --workspace                   # 790 tests
+$ cargo test --workspace                   # 795 tests
 $ cargo nextest run --workspace            # the same tests, in parallel; this is what CI runs
 $ cargo clippy --workspace --all-targets -- -D warnings
 $ cargo fmt --all --check
@@ -576,7 +576,7 @@ Three workflows under `.github/workflows`.
 The dependency cache is shared across the matrix, so the first job to finish warms it for
 the rest.
 
-**`release.yml`** runs when a tag of the form `v0.3.0` is pushed. It builds `ferroxl-mcp`
+**`release.yml`** runs when a tag of the form `v0.4.0` is pushed. It builds `ferroxl-mcp`
 for five targets:
 
 | Target | Archive |
@@ -601,7 +601,7 @@ library by version, so publishing both at once fails in a way that reads like a 
 number is wrong rather than a race. See [docs/PUBLISHING.md](docs/PUBLISHING.md).
 
 ```console
-$ git tag v0.3.0 && git push origin v0.3.0
+$ git tag v0.4.0 && git push origin v0.4.0
 ```
 
 ## License

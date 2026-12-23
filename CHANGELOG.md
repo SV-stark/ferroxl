@@ -5,6 +5,20 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-23
+
+### Added
+
+- **Formula engine expanded from 68 → 142 Excel functions**:
+  - **Date & Time (18)**: `DATE`, `DATEDIF` (`Y`/`M`/`D`/`YM`/`MD`/`YD`), `DAY`, `DAYS`, `EDATE`, `EOMONTH`, `HOUR`, `MINUTE`, `MONTH`, `NETWORKDAYS`, `NOW`, `SECOND`, `TIME`, `TODAY`, `WEEKDAY` (types 1, 2, 3, 11–17), `WORKDAY`, `YEAR`, `YEARFRAC` (bases 0–4).
+  - **Conditional Stats & `SUBTOTAL` (14)**: `AVERAGEIF`, `AVERAGEIFS`, `MAXIFS`, `MINIFS`, `COUNTBLANK`, `RANK`, `RANK.EQ`, `LARGE`, `SMALL`, `STDEV`, `STDEV.S`, `STDEV.P`, `VAR.S`, `SUBTOTAL` (codes `1..=11` and `101..=111`).
+  - **Financial Core (9)**: `NPV`, `XNPV`, `IRR`, `XIRR`, `PMT`, `PV`, `FV`, `NPER`, `RATE`.
+  - **Text & Info / Logical / Error (19)**: `CHAR`, `CLEAN`, `CODE`, `EXACT`, `N`, `NUMBERVALUE`, `REPLACE`, `T`, `TEXT`, `TEXTAFTER`, `TEXTBEFORE`, `TEXTJOIN`, `TEXTSPLIT`, `ERROR.TYPE`, `ISERR`, `ISNONTEXT`, `NA`, `TYPE`, `XOR`.
+  - **Dynamic Arrays & `LET` (14)**: `SEQUENCE`, `UNIQUE`, `SORT`, `FILTER`, `TAKE`, `DROP`, `VSTACK`, `HSTACK`, `TOCOL`, `TOROW`, `CHOOSEROWS`, `CHOOSECOLS`, `TRANSPOSE`, `LET`, plus public `formula::eval::evaluate_array()`.
+- **Defined-name and structured Table column resolution**:
+  - Added optional `ValueSource::resolve_name` and `ValueSource::resolve_table_column` hooks, implemented on `Workbook::recalculate()`'s `Snapshot` so formulas like `=SUM(SalesData)` and `=SUM(Orders[Total])` evaluate cleanly.
+  - Tokenizer now accepts structured `Table[Column]` references.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
