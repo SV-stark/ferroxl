@@ -1134,7 +1134,7 @@ pub fn audit_health(workspace: &Workspace, args: &Args) -> Handled {
     ))
 }
 
-/// Recalculate all formulas in dependency order and cache computed values in <v> tags.
+/// Recalculate all formulas in dependency order and cache computed values in `<v>` tags.
 pub fn recalculate_workbook(workspace: &Workspace, args: &Args) -> Handled {
     let path = args.require_str("path")?;
     let dry_run = args.opt_bool("dry_run", false);

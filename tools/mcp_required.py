@@ -65,6 +65,9 @@ VALUES = {
     "sql_query": {
         "query": "SELECT * FROM [Data]",
     },
+    "sort_range": {
+        "by": "Item",
+    },
 }
 
 SHARED = {
@@ -130,6 +133,14 @@ EXPECTED = {
         "is not a table on this sheet",
         "a reader cannot conjure the table it reads; the probe workbook has none",
     ),
+    "close_session": (
+        "no open session for",
+        "a session must be opened before it can be closed",
+    ),
+    "save_session": (
+        "no open session for",
+        "a session must be opened before it can be saved",
+    ),
 }
 
 
@@ -179,7 +190,7 @@ def main() -> int:
             if name == "reconcile_ranges":
                 seed(server, f"{name}.a.xlsx")
                 seed(server, f"{name}.b.xlsx")
-            arguments = {"path": workbook}
+            arguments = {} if name == "list_sessions" else {"path": workbook}
             if name == "reconcile_ranges":
                 arguments = {
                     "path_a": f"{name}.a.xlsx",
