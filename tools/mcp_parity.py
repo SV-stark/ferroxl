@@ -215,7 +215,7 @@ def test_summarize_range(server):
 def test_export_csv(server):
     p = seed(server, "csv.xlsx")
     result = server.ok("export_csv", path=p, sheet="Data", range="A1:B3")
-    text = " ".join(part.get("text", "") for part in result.get("content", []))
+    text = result.get("structuredContent", {}).get("csv", "")
     sheet = book(p)["Data"]
     check(
         "export_csv emits every cell of the range",
