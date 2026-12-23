@@ -196,13 +196,13 @@ pub fn failure(id: &Value, error: &RpcFailure) -> Value {
 /// MCP distinguishes a tool that ran but failed (`isError: true` with the message in
 /// `content`) from a protocol-level error, and the difference matters to the agent: the
 /// former is something the model can reason about and retry.
+///
+/// Keeps `content` to the concise one-line `summary` and emits the JSON once in
+/// `structuredContent`, avoiding duplicate pretty-printed serialization on every call.
 pub fn tool_result(summary: &str, structured: Value) -> Value {
-    let rendered =
-        serde_json::to_string_pretty(&structured).unwrap_or_else(|_| summary.to_string());
     json!({
         "content": [
             { "type": "text", "text": summary },
-            { "type": "text", "text": rendered },
         ],
         "isError": false,
         "structuredContent": structured,
@@ -288,16 +288,12 @@ mod tests {
     }
 
     #[test]
-    fn tool_results_carry_both_text_and_structured_content() {
+    fn tool_results_carry_summary_text_and_structured_content_without_duplication() {
         let result = tool_result("two rows", json!({"rows": [[1, 2]]}));
         assert_eq!(result["isError"], json!(false));
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
         assert_eq!(result["content"][0]["text"], json!("two rows"));
         assert_eq!(result["structuredContent"]["rows"][0][1], json!(2));
-        // The second text block is the pretty-printed JSON of the structured content.
-        assert!(result["content"][1]["text"]
-            .as_str()
-            .unwrap()
-            .contains("\"rows\""));
     }
 
     #[test]

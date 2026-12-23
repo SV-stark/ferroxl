@@ -87,6 +87,22 @@ fn build_catalogue() -> Vec<ToolSpec> {
                     ("range", string("A1 range, for example \"B2:F40\". Defaults to the used range.")),
                     ("include_empty", boolean("Include cells with no value. Defaults to true.")),
                     (
+                        "evaluate",
+                        boolean(
+                            "When true, evaluate formulas in memory without saving and return \
+                             both `cached` (file `<v>`) and `computed` side-by-side along with \
+                             any `unresolved_reason`.",
+                        ),
+                    ),
+                    (
+                        "format",
+                        enum_of(
+                            &["cells", "matrix"],
+                            "\"cells\" (default) returns per-cell metadata objects; \
+                             \"matrix\" returns a compact 2D `values` array (~30x fewer tokens).",
+                        ),
+                    ),
+                    (
                         "filter",
                         object(
                             &[
@@ -859,6 +875,13 @@ fn build_catalogue() -> Vec<ToolSpec> {
                 &[
                     ("path", string("Path to the workbook.")),
                     ("close", boolean("Also close the session after saving. Defaults to false.")),
+                    (
+                        "recalculate",
+                        boolean(
+                            "When true, recalculate formulas in topological order and cache `<v>` \
+                             values before writing to disk. Defaults to false.",
+                        ),
+                    ),
                 ],
                 &["path"],
             ),

@@ -134,13 +134,40 @@ pub fn describe_sheet(workspace: &Workspace, args: &Args) -> Handled {
     Ok((summary, payload))
 }
 
-/// Read a rectangle of cells, optionally filtering rows by a column predicate.
+/// Read a rectangle of cells, optionally filtering rows by a column predicate and/or
+/// evaluating formulas in memory (`evaluate: true`) without modifying the file.
 pub fn read_cells(workspace: &Workspace, args: &Args) -> Handled {
-    let workbook = open(workspace, args)?;
+    let mut workbook = open(workspace, args)?;
     let index = sheet_index(&workbook, args)?;
+    let evaluate_live = args.opt_bool("evaluate", false);
+
+    // Capture cached `<v>` values before recalculating so the caller can compare
+    // what the file stored vs what ferroxl freshly computed.
+    let (cached_before, recalc_report) = if evaluate_live {
+        let sheet_title = workbook.worksheets[index].title.clone();
+        let before: std::collections::BTreeMap<String, CellValue> = workbook.worksheets[index]
+            .cells()
+            .filter_map(|cell| {
+                let coord = cell.coordinate();
+                workbook.worksheets[index]
+                    .cached_value(&coord)
+                    .cloned()
+                    .map(|v| (coord, v))
+            })
+            .collect();
+        let report = workbook.recalculate();
+        let _ = sheet_title;
+        (Some(before), Some(report))
+    } else {
+        (None, None)
+    };
+
     let sheet = &workbook.worksheets[index];
     let range = used_range(sheet, args)?;
     let include_empty = args.opt_bool("include_empty", true);
+    let matrix_mode = args
+        .opt_str("format")
+        .is_some_and(|f| f.eq_ignore_ascii_case("matrix"));
 
     let filter_obj = args.opt_object("filter");
     let cells = cells_in_range(sheet, &range)?;
@@ -234,6 +261,77 @@ pub fn read_cells(workspace: &Workspace, args: &Args) -> Handled {
         None
     };
 
+    if matrix_mode {
+        let (start_str, end_str) = range.split_once(':').unwrap_or((&range, &range));
+        let (sc_letter, sr) = ferroxl::coordinate_from_string(start_str).map_err(err)?;
+        let (ec_letter, er) = ferroxl::coordinate_from_string(end_str).map_err(err)?;
+        let sc = ferroxl::column_index_from_string(&sc_letter).map_err(err)?;
+        let ec = ferroxl::column_index_from_string(&ec_letter).map_err(err)?;
+        let (start_col, end_col) = (sc.min(ec), sc.max(ec));
+        let (start_row, end_row) = (sr.min(er), sr.max(er));
+
+        let mut matrix: Vec<Vec<Value>> = Vec::new();
+        for r in start_row..=end_row {
+            if let Some(ref allowed) = allowed_rows {
+                if !allowed.contains(&r) {
+                    continue;
+                }
+            }
+            let mut row_vals: Vec<Value> = Vec::with_capacity((end_col - start_col + 1) as usize);
+            for c in start_col..=end_col {
+                let letter = ferroxl::get_column_letter(c).map_err(err)?;
+                let coord = format!("{letter}{r}");
+                let raw = sheet.cell_value(&coord).unwrap_or(CellValue::None);
+                let chosen = if evaluate_live && matches!(raw, CellValue::Formula(_)) {
+                    sheet.cached_value(&coord).cloned().unwrap_or(raw)
+                } else {
+                    raw
+                };
+                let scalar = match chosen {
+                    CellValue::None => Value::Null,
+                    CellValue::Bool(b) => Value::Bool(b),
+                    CellValue::Number(n) => {
+                        if n.is_finite() {
+                            json!(n)
+                        } else {
+                            Value::String(n.to_string())
+                        }
+                    }
+                    CellValue::Text(s) | CellValue::Formula(s) | CellValue::Error(s) => {
+                        Value::String(s)
+                    }
+                    CellValue::Date(d) => Value::String(d.to_string()),
+                    CellValue::DateTime(dt) => Value::String(dt.to_string()),
+                    CellValue::Time(t) => Value::String(t.to_string()),
+                    CellValue::Duration(d) => Value::String(d.to_string()),
+                };
+                row_vals.push(scalar);
+            }
+            matrix.push(row_vals);
+        }
+        let row_count = matrix.len();
+        let mut payload = json!({
+            "sheet": sheet.title,
+            "range": range,
+            "values": matrix,
+        });
+        if let Some(ref report) = recalc_report {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "recalc_summary".to_string(),
+                    json!({
+                        "computed_count": report.computed_count(),
+                        "unresolved_count": report.unresolved.len(),
+                    }),
+                );
+            }
+        }
+        return Ok((
+            format!("{range} in {}: {row_count} row(s)", sheet.title),
+            payload,
+        ));
+    }
+
     let mut rows: Vec<Value> = Vec::new();
     let mut included = 0usize;
     for (coordinate, value) in cells {
@@ -251,12 +349,40 @@ pub fn read_cells(workspace: &Workspace, args: &Args) -> Handled {
         if !empty {
             included += 1;
         }
-        rows.push(json!({
+        let mut entry = json!({
             "cell": coordinate,
             "value": values::to_json(&value),
             "display": values::to_display(&value),
             "number_format": sheet.number_format(&coordinate),
-        }));
+        });
+        if evaluate_live && matches!(value, CellValue::Formula(_)) {
+            if let Some(obj) = entry.as_object_mut() {
+                let cached = cached_before
+                    .as_ref()
+                    .and_then(|m| m.get(&coordinate))
+                    .map(values::to_json)
+                    .unwrap_or(Value::Null);
+                let computed = sheet
+                    .cached_value(&coordinate)
+                    .map(values::to_json)
+                    .unwrap_or(Value::Null);
+                obj.insert("cached".to_string(), cached);
+                obj.insert("computed".to_string(), computed);
+                if let Some(ref report) = recalc_report {
+                    if let Some(unres) = report
+                        .unresolved
+                        .iter()
+                        .find(|u| u.sheet == sheet.title && u.coordinate == coordinate)
+                    {
+                        obj.insert(
+                            "unresolved_reason".to_string(),
+                            Value::String(unres.reason.clone()),
+                        );
+                    }
+                }
+            }
+        }
+        rows.push(entry);
     }
     let summary = format!(
         "{} in {}: {included} populated cell{}",
@@ -264,14 +390,23 @@ pub fn read_cells(workspace: &Workspace, args: &Args) -> Handled {
         sheet.title,
         if included == 1 { "" } else { "s" }
     );
-    Ok((
-        summary,
-        json!({
-            "sheet": sheet.title,
-            "range": range,
-            "cells": rows,
-        }),
-    ))
+    let mut payload = json!({
+        "sheet": sheet.title,
+        "range": range,
+        "cells": rows,
+    });
+    if let Some(ref report) = recalc_report {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "recalc_summary".to_string(),
+                json!({
+                    "computed_count": report.computed_count(),
+                    "unresolved_count": report.unresolved.len(),
+                }),
+            );
+        }
+    }
+    Ok((summary, payload))
 }
 
 /// List the formula cells in a range.

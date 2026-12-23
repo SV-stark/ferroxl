@@ -5,6 +5,21 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-23
+
+### Added
+
+- **Opt-in live evaluation (`ferroxl-mcp`)**:
+  - Added `evaluate?: bool` to `read_cells` (evaluates formulas in memory without saving, returning `cached`, `computed`, and `unresolved_reason` side-by-side plus `recalc_summary`).
+  - Added `recalculate?: bool` to `save_session` (recalculates in topological order and caches `<v>` values before flushing to disk).
+- **Compact 2D matrix read format (`ferroxl-mcp`)**:
+  - Added `format?: "cells" | "matrix"` to `read_cells`. `"matrix"` returns a compact 2D `values` array matching GridCraft's `read_range`, working seamlessly with both `filter` and `evaluate: true`.
+
+### Changed
+
+- **Eliminated duplicate JSON serialization in `rpc::tool_result()` (`ferroxl-mcp`)**:
+  - `content` now carries only the concise one-line `summary` and JSON is emitted once in `structuredContent` (cutting `read_cells` 50-row responses from ~24,068 tokens to **~771 tokens** with `format: "matrix"`, and ~2× smaller across all other tools).
+
 ## [0.4.0] - 2026-12-23
 
 ### Added

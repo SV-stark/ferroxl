@@ -177,10 +177,16 @@ impl Workspace {
         Ok(true)
     }
 
-    /// Flush a cached session workbook to disk, optionally removing it from memory.
-    pub fn save_session(&self, path: &str, close: bool) -> Result<bool, String> {
+    /// Flush a cached session workbook to disk, optionally recalculating formulas and/or
+    /// removing it from memory.
+    pub fn save_session(
+        &self,
+        path: &str,
+        close: bool,
+        recalculate: bool,
+    ) -> Result<(bool, Option<(usize, usize)>), String> {
         let resolved = self.resolve_spreadsheet(path)?;
-        let (workbook, was_dirty) = {
+        let (mut workbook, was_dirty) = {
             let mut sessions = self
                 .sessions
                 .lock()
@@ -192,7 +198,13 @@ impl Workspace {
             let was_dirty = entry.dirty;
             (wb, was_dirty)
         };
-        self.write_to_disk(workbook, &resolved, path)?;
+        let recalc_counts = if recalculate {
+            let report = workbook.recalculate();
+            Some((report.computed_count(), report.unresolved.len()))
+        } else {
+            None
+        };
+        self.write_to_disk(workbook.clone(), &resolved, path)?;
         let mut sessions = self
             .sessions
             .lock()
@@ -200,9 +212,12 @@ impl Workspace {
         if close {
             sessions.remove(&resolved);
         } else if let Some(entry) = sessions.get_mut(&resolved) {
+            if recalculate {
+                entry.workbook = workbook;
+            }
             entry.dirty = false;
         }
-        Ok(was_dirty)
+        Ok((was_dirty, recalc_counts))
     }
 
     /// Close a cached session workbook without writing. Refuses if dirty unless `discard`.

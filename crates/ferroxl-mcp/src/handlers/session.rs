@@ -22,17 +22,26 @@ pub fn open_session(workspace: &Workspace, args: &Args) -> Handled {
     Ok((summary, json!({ "path": path, "newly_opened": opened })))
 }
 
-/// Flush a session workbook to disk, optionally closing the session.
+/// Flush a session workbook to disk, optionally recalculating formulas and/or closing the session.
 pub fn save_session(workspace: &Workspace, args: &Args) -> Handled {
     let path = args.require_str("path")?;
     let close = args.opt_bool("close", false);
-    let was_dirty = workspace.save_session(&path, close)?;
+    let recalculate = args.opt_bool("recalculate", false);
+    let (was_dirty, recalc_counts) = workspace.save_session(&path, close, recalculate)?;
     let state = if close { "saved and closed" } else { "saved" };
-    let summary = format!("{state} session {path}");
-    Ok((
-        summary,
-        json!({ "path": path, "was_dirty": was_dirty, "closed": close }),
-    ))
+    let mut payload = json!({ "path": path, "was_dirty": was_dirty, "closed": close });
+    let summary = if let Some((computed, unresolved)) = recalc_counts {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("computed_count".to_string(), json!(computed));
+            obj.insert("unresolved_count".to_string(), json!(unresolved));
+        }
+        format!(
+            "{state} session {path} (recalculated: {computed} computed, {unresolved} unresolved)"
+        )
+    } else {
+        format!("{state} session {path}")
+    };
+    Ok((summary, payload))
 }
 
 /// Close a session workbook without saving.
